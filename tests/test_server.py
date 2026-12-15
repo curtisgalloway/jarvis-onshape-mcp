@@ -2909,3 +2909,73 @@ class TestUnknownTool:
         """Test calling an unknown tool."""
         with pytest.raises(ValueError, match="Unknown tool"):
             await call_tool("unknown_tool", {})
+
+
+_D, _W, _E = "a" * 24, "b" * 24, "c" * 24
+_URL = f"https://cad.onshape.com/documents/{_D}/w/{_W}/e/{_E}"
+
+
+class TestUrlArgument:
+    """A pasted Onshape URL is applied once, in front of every handler."""
+
+    @pytest.mark.asyncio
+    async def test_schema_gets_url_and_ids_stop_being_required(self):
+        tools = {t.name: t for t in await list_tools()}
+        schema = tools["get_parts"].inputSchema
+        assert "url" in schema["properties"]
+        assert not {"documentId", "workspaceId", "elementId"} & set(schema.get("required", []))
+        assert "url" not in tools["list_documents"].inputSchema["properties"]
+        assert tools["open_onshape_url"].inputSchema["required"] == ["url"]
+
+    @pytest.mark.asyncio
+    async def test_url_fills_ids_before_handler(self):
+        with patch("onshape_mcp.server.partstudio_manager") as mgr:
+            mgr.get_parts = AsyncMock(return_value=[])
+            await call_tool("get_parts", {"url": _URL})
+            mgr.get_parts.assert_awaited_once_with(_D, _W, _E)
+
+    @pytest.mark.asyncio
+    async def test_document_id_as_url(self):
+        with patch("onshape_mcp.server.partstudio_manager") as mgr:
+            mgr.get_parts = AsyncMock(return_value=[])
+            await call_tool("get_parts", {"documentId": _URL})
+            mgr.get_parts.assert_awaited_once_with(_D, _W, _E)
+
+    @pytest.mark.asyncio
+    async def test_explicit_element_wins(self):
+        with patch("onshape_mcp.server.partstudio_manager") as mgr:
+            mgr.get_parts = AsyncMock(return_value=[])
+            await call_tool("get_parts", {"url": _URL, "elementId": "other"})
+            mgr.get_parts.assert_awaited_once_with(_D, _W, "other")
+
+    @pytest.mark.asyncio
+    async def test_version_url_fails_mutating_tool(self):
+        with patch("onshape_mcp.server.partstudio_manager") as mgr:
+            mgr.add_feature = AsyncMock()
+            result = await call_tool(
+                "create_sketch_rectangle",
+                {"url": _URL.replace("/w/", "/v/"), "corner1": [0, 0], "corner2": [1, 1]},
+            )
+            assert "version" in result[0].text and "open the workspace" in result[0].text
+            mgr.add_feature.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_bad_url_is_an_error_message(self):
+        result = await call_tool("get_parts", {"url": "https://example.com/x"})
+        assert result[0].text.startswith("Error:")
+
+    @pytest.mark.asyncio
+    async def test_open_onshape_url_resolves(self):
+        with patch(
+            "onshape_mcp.server.open_onshape_url",
+            new_callable=AsyncMock,
+            return_value={"document": "Doc"},
+        ) as opener:
+            result = await call_tool("open_onshape_url", {"url": _URL})
+            assert '"Doc"' in result[0].text
+            assert opener.await_args.args[1].element_id == _E
+
+    @pytest.mark.asyncio
+    async def test_open_onshape_url_bad_url(self):
+        result = await call_tool("open_onshape_url", {"url": "nope"})
+        assert result[0].text.startswith("Error:")
