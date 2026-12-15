@@ -48,3 +48,13 @@ def test_rejects_unsafe_or_bad(bad):
     with pytest.raises(BuildError) as exc:
         evaluate(bad, {}, "parts.x/box")
     assert exc.value.path == "parts.x/box"
+
+
+def test_nested_power_overflows_fast_instead_of_hanging():
+    with pytest.raises(BuildError):
+        evaluate("(9**60)**60", {}, "p")
+
+
+def test_negative_base_fractional_power_is_an_error():
+    with pytest.raises(BuildError, match="no real value"):
+        evaluate("(-8)**0.5", {}, "p")

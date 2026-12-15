@@ -81,11 +81,20 @@ def _finite(x: float, path: str, source: Any) -> float:
     return x
 
 
+def _real(x: Any, path: str, source: str) -> float:
+    # A negative base to a fractional power gives a complex number.
+    if isinstance(x, complex):
+        raise BuildError(path, f"{source!r} has no real value")
+    return float(x)
+
+
 def _walk(node: ast.AST, env: Mapping[str, float], path: str, source: str) -> float:
     if isinstance(node, ast.Constant):
         if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
             raise BuildError(path, f"only numbers are allowed in {source!r}")
-        return node.value
+        # Floats only: integer ** stays exact and can grow without bound
+        # (e.g. (9**60)**60), while float ** raises OverflowError at once.
+        return float(node.value)
     if isinstance(node, ast.Name):
         if node.id in env:
             return env[node.id]
@@ -97,7 +106,7 @@ def _walk(node: ast.AST, env: Mapping[str, float], path: str, source: str) -> fl
         right = _walk(node.right, env, path, source)
         if isinstance(node.op, ast.Pow) and abs(right) > _MAX_EXPONENT:
             raise BuildError(path, f"exponent too large in {source!r}")
-        return _BINOPS[type(node.op)](left, right)
+        return _real(_BINOPS[type(node.op)](left, right), path, source)
     if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
         return _UNARY[type(node.op)](_walk(node.operand, env, path, source))
     if isinstance(node, ast.Call):
@@ -108,7 +117,7 @@ def _walk(node: ast.AST, env: Mapping[str, float], path: str, source: str) -> fl
             and node.args
         ):
             args = [_walk(a, env, path, source) for a in node.args]
-            return _FUNCS[node.func.id](*args)
+            return _real(_FUNCS[node.func.id](*args), path, source)
         raise BuildError(path, f"unsupported call in {source!r}")
     raise BuildError(path, f"unsupported syntax in {source!r}")
 
