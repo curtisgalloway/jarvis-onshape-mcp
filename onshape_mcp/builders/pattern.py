@@ -3,6 +3,7 @@
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
 
+from ._axis import build_axis_query
 from ._units import parse_length
 
 
@@ -214,15 +215,23 @@ class CircularPatternBuilder:
         self,
         name: str = "Circular pattern",
         count: int = 4,
+        axis_edge_id: Optional[str] = None,
+        axis_feature_id: Optional[str] = None,
     ):
         """Initialize circular pattern builder.
 
         Args:
             name: Name of the pattern feature
             count: Total number of instances including the original
+            axis_edge_id: Deterministic id of a linear edge or sketch line to
+                rotate about. Wins over `axis_feature_id`.
+            axis_feature_id: Feature id of a sketch holding a line along the
+                axis (see `api.axis_reference.ensure_axis_sketch`).
         """
         self.name = name
         self.count = count
+        self.axis_edge_id = axis_edge_id
+        self.axis_feature_id = axis_feature_id
         self.angle = 360.0
         self.angle_variable: Optional[str] = None
         self.feature_queries: List[str] = []
@@ -281,29 +290,10 @@ class CircularPatternBuilder:
     def _build_axis_query(self) -> Dict[str, Any]:
         """Build the rotation axis query parameter.
 
-        Returns:
-            Axis query parameter dictionary
+        Raises:
+            ValueError: If neither `axis_edge_id` nor `axis_feature_id` is set.
         """
-        axis_map = {
-            "X": "RIGHT",
-            "Y": "TOP",
-            "Z": "FRONT",
-        }
-        axis_value = axis_map.get(self.axis, "FRONT")
-
-        return {
-            "btType": "BTMParameterQueryList-148",
-            "queries": [
-                {
-                    "btType": "BTMIndividualQuery-138",
-                    "deterministicIds": [],
-                    "queryStatement": None,
-                    "queryString": f'query = qCreatedBy(makeId("{axis_value}"), EntityType.EDGE);',
-                }
-            ],
-            "parameterId": "axisQuery",
-            "parameterName": "",
-        }
+        return build_axis_query("axis", self.axis_edge_id, self.axis_feature_id)
 
     def build(self) -> Dict[str, Any]:
         """Build the circular pattern feature JSON.
@@ -331,14 +321,9 @@ class CircularPatternBuilder:
                 "namespace": "",
                 "parameters": [
                     {
-                        "btType": "BTMParameterQueryList-148",
-                        "queries": [
-                            {
-                                "btType": "BTMIndividualQuery-138",
-                                "deterministicIds": self.feature_queries,
-                            }
-                        ],
-                        "parameterId": "entities",
+                        "btType": "BTMParameterFeatureList-1749",
+                        "featureIds": self.feature_queries,
+                        "parameterId": "instanceFunction",
                         "parameterName": "",
                     },
                     self._build_axis_query(),
@@ -357,6 +342,12 @@ class CircularPatternBuilder:
                         "units": "",
                         "expression": angle_expression,
                         "parameterId": "angle",
+                        "parameterName": "",
+                    },
+                    {
+                        "btType": "BTMParameterBoolean-144",
+                        "value": True,
+                        "parameterId": "equalSpace",
                         "parameterName": "",
                     },
                     {

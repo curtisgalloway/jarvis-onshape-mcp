@@ -3,6 +3,8 @@
 from enum import Enum
 from typing import Any, Dict, Optional
 
+from ._axis import build_axis_query
+
 
 class RevolveType(Enum):
     """Revolve operation type."""
@@ -23,6 +25,8 @@ class RevolveBuilder:
         axis: str = "Y",
         angle: float = 360.0,
         operation_type: RevolveType = RevolveType.NEW,
+        axis_edge_id: Optional[str] = None,
+        axis_feature_id: Optional[str] = None,
     ):
         """Initialize revolve builder.
 
@@ -32,6 +36,12 @@ class RevolveBuilder:
             axis: Axis of revolution ("X", "Y", or "Z")
             angle: Revolve angle in degrees
             operation_type: Type of revolve operation
+            axis_edge_id: Deterministic id of a linear edge or sketch line to
+                revolve about. Wins over `axis_feature_id`.
+            axis_feature_id: Feature id of a sketch holding a line along the
+                axis (see `api.axis_reference.ensure_axis_sketch`). A Part
+                Studio has no world-axis entities, so `axis` alone cannot be
+                queried.
         """
         self.name = name
         self.sketch_feature_id = sketch_feature_id
@@ -40,6 +50,8 @@ class RevolveBuilder:
         self.angle_variable: Optional[str] = None
         self.operation_type = operation_type
         self.opposite_direction = False
+        self.axis_edge_id = axis_edge_id
+        self.axis_feature_id = axis_feature_id
 
     def set_sketch(self, sketch_feature_id: str) -> "RevolveBuilder":
         """Set the sketch to revolve.
@@ -92,31 +104,12 @@ class RevolveBuilder:
         return self
 
     def _build_axis_query(self) -> Dict[str, Any]:
-        """Build the axis query parameter based on the selected axis.
+        """Build the axis query parameter from an edge id or axis sketch.
 
-        Returns:
-            Axis query parameter dictionary
+        Raises:
+            ValueError: If neither `axis_edge_id` nor `axis_feature_id` is set.
         """
-        axis_map = {
-            "X": "RIGHT",
-            "Y": "TOP",
-            "Z": "FRONT",
-        }
-        axis_value = axis_map.get(self.axis, "TOP")
-
-        return {
-            "btType": "BTMParameterQueryList-148",
-            "queries": [
-                {
-                    "btType": "BTMIndividualQuery-138",
-                    "deterministicIds": [],
-                    "queryStatement": None,
-                    "queryString": f'query = qCreatedBy(makeId("{axis_value}"), EntityType.EDGE);',
-                }
-            ],
-            "parameterId": "axis",
-            "parameterName": "",
-        }
+        return build_axis_query("axis", self.axis_edge_id, self.axis_feature_id)
 
     def build(self) -> Dict[str, Any]:
         """Build the revolve feature JSON.
