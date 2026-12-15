@@ -85,6 +85,9 @@ call.
 
 ## Tool index
 
+### New simple parts: start here
+- build_part — FIRST CHOICE for a new simple part (case, bracket, plate, spacer, standoff block): a whole part as one JSON CSG tree in ONE call, rebuilt in place by name, with `enclosure` for a case with lid, lip, standoffs and port cutouts. Use the native sketch/extrude/fillet tools below to edit existing features, or when the part is not a simple CSG.
+
 ### Documents
 - create_document — new doc. Returns (document_id, workspace_id, part_studio_id) in ONE call.
 - get_document_summary / get_document — structure and metadata
@@ -2425,7 +2428,15 @@ async def list_tools() -> list[Tool]:
                 "- patterns: grid{count[nx,ny,nz],step[dx,dy,dz],child}, "
                 "circular{count,angle:360,child} (about Z through the origin)\n"
                 "- hole{d,depth (default through),cbore_d+cbore_depth | csink_d}: a tool pointing "
-                "down -Z from its origin; translate it to the surface and subtract it.\n\n"
+                "down -Z from its origin; translate it to the surface and subtract it.\n"
+                "- enclosure (a whole `parts` entry, not nestable; makes parts <key>_base and <key>_lid): "
+                "{inner[x,y,z]|outer, wall, floor, lid (default floor), r, split{lid_h,lip_h,clearance}, "
+                "layout:print|assembled, standoffs[{at[x,y],h,od,hole_d}], cutouts[{face:+X|-X|+Y|-Y|top|bottom, "
+                "shape:rect|rounded_rect|circle, size[w,h]|d, r, pos, z}], extra{base,lid,base_subtract,lid_subtract}}. "
+                "Cavity centered on X/Y, base on Z=0; side cutout pos = offset along the face (right as seen from "
+                "outside), z = center height. Example: {\"case\":{\"enclosure\":{\"inner\":[50,30,20],\"wall\":2,"
+                "\"floor\":2,\"r\":3,\"split\":{\"lid_h\":8,\"lip_h\":2},\"cutouts\":[{\"face\":\"+X\","
+                "\"size\":[9,3.5],\"z\":6}]}}}\n\n"
                 "Example: 60x40x10 plate, r=4 corners, four 3.2 mm corner holes inset 6 mm:\n"
                 '{"name":"plate","params":{"w":60,"d":40,"t":10,"inset":6},"parts":{"plate":'
                 '{"difference":[{"rounded_box":{"size":["w","d","t"],"r":4}},'

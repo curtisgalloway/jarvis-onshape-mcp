@@ -128,6 +128,16 @@ Mode B with a careful human review beats letting Claude attempt the whole
 thing autonomously. See `RESEARCH.md` for the experimental data behind that
 recommendation.
 
+## `build_part` or the native tools?
+
+For a new simple part (case, bracket, plate, spacer), use `build_part`: describe
+the part as one OpenSCAD-style JSON tree (primitives, booleans, fillets,
+patterns, holes, and an `enclosure` helper for a case with lid, lip, standoffs
+and port cutouts) and it is built in one call, rebuilt in place when you call it
+again with the same name, and reported with volume and bounding box. Use the
+native sketch/extrude/fillet tools to edit existing features or for
+sketch-driven shapes. See [`docs/build_part.md`](docs/build_part.md).
+
 ## Tool surface
 
 Roughly 60 tools across these groups:

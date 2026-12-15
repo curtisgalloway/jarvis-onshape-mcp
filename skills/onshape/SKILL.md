@@ -8,6 +8,10 @@ description: Protocols for driving Onshape CAD via the onshape-mcp plugin. Rende
 Loaded as context for any Claude session driving the Jarvis Onshape MCP plugin.
 Encodes the protocols that keep CAD builds from silently failing. Short, imperative.
 
+## build_part vs the native tools
+
+For a NEW simple part (case, bracket, plate, spacer, standoff block), start with `build_part`: the whole part is one JSON CSG tree (boxes, cylinders, extrudes, booleans, fillets, patterns, holes, and an `enclosure` helper for a case with lid, lip, standoffs and port cutouts), built in one call and rebuilt in place by name. The reply gives each part's volume and bounding box, so check them against your hand-computed numbers. Use the native sketch/extrude/fillet tools to edit features that already exist, for sketch-driven profiles, or for anything that is not a simple CSG. Full reference: `docs/build_part.md`.
+
 ## Think out loud
 
 Before every non-trivial tool call (sketch, extrude, boolean, fillet,
