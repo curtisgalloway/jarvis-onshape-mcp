@@ -70,6 +70,7 @@ class TestOnshapeClient:
     async def test_get_request_success(self, onshape_client, mock_httpx_client):
         """Test successful GET request."""
         mock_response = Mock()
+        mock_response.status_code = 200
         mock_response.json.return_value = {"data": "test"}
         mock_response.raise_for_status.return_value = None
         mock_httpx_client.get.return_value = mock_response
@@ -90,6 +91,7 @@ class TestOnshapeClient:
     async def test_get_request_with_params(self, onshape_client, mock_httpx_client):
         """Test GET request with query parameters."""
         mock_response = Mock()
+        mock_response.status_code = 200
         mock_response.json.return_value = {"data": "test"}
         mock_response.raise_for_status.return_value = None
         mock_httpx_client.get.return_value = mock_response
@@ -106,6 +108,7 @@ class TestOnshapeClient:
     ):
         """get_raw should return response.content (bytes) and follow redirects by default."""
         mock_response = Mock()
+        mock_response.status_code = 200
         mock_response.content = b"ISO-10303-21;\nHEADER;\nENDSEC;"
         mock_response.raise_for_status.return_value = None
         mock_httpx_client.get.return_value = mock_response
@@ -121,9 +124,8 @@ class TestOnshapeClient:
     async def test_get_raw_http_error(self, onshape_client, mock_httpx_client):
         """get_raw should raise on non-2xx response."""
         mock_response = Mock()
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
-            "404", request=Mock(), response=Mock(status_code=404)
-        )
+        mock_response.status_code = 404
+        mock_response.text = "not here"
         mock_httpx_client.get.return_value = mock_response
 
         with pytest.raises(httpx.HTTPStatusError):
@@ -133,9 +135,8 @@ class TestOnshapeClient:
     async def test_get_request_http_error(self, onshape_client, mock_httpx_client):
         """Test GET request handling HTTP errors."""
         mock_response = Mock()
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
-            "Not Found", request=Mock(), response=Mock(status_code=404)
-        )
+        mock_response.status_code = 404
+        mock_response.text = "not here"
         mock_httpx_client.get.return_value = mock_response
 
         with pytest.raises(httpx.HTTPStatusError):
@@ -145,6 +146,7 @@ class TestOnshapeClient:
     async def test_post_request_success(self, onshape_client, mock_httpx_client):
         """Test successful POST request."""
         mock_response = Mock()
+        mock_response.status_code = 200
         mock_response.json.return_value = {"created": True}
         mock_response.raise_for_status.return_value = None
         mock_response.status_code = 200
@@ -167,6 +169,7 @@ class TestOnshapeClient:
     async def test_post_request_with_params(self, onshape_client, mock_httpx_client):
         """Test POST request with query parameters."""
         mock_response = Mock()
+        mock_response.status_code = 200
         mock_response.json.return_value = {"created": True}
         mock_response.raise_for_status.return_value = None
         mock_response.status_code = 200
@@ -184,6 +187,7 @@ class TestOnshapeClient:
     async def test_delete_request_success(self, onshape_client, mock_httpx_client):
         """Test successful DELETE request."""
         mock_response = Mock()
+        mock_response.status_code = 200
         mock_response.json.return_value = {"deleted": True}
         mock_response.raise_for_status.return_value = None
         mock_httpx_client.delete.return_value = mock_response
@@ -197,6 +201,7 @@ class TestOnshapeClient:
     async def test_delete_request_with_params(self, onshape_client, mock_httpx_client):
         """Test DELETE request with query parameters."""
         mock_response = Mock()
+        mock_response.status_code = 200
         mock_response.json.return_value = {"deleted": True}
         mock_response.raise_for_status.return_value = None
         mock_httpx_client.delete.return_value = mock_response
@@ -269,3 +274,40 @@ class TestOnshapeClient:
 
         # Verify path is appended correctly
         # This is tested indirectly through the get/post/delete methods
+
+
+class TestErrorBodyInMessage:
+    """4xx/5xx responses raise HTTPStatusError carrying Onshape's response body."""
+
+    @staticmethod
+    def _error_response(status: int, body: str) -> Mock:
+        response = Mock()
+        response.status_code = status
+        response.text = body
+        return response
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["get", "get_raw", "post", "delete"])
+    async def test_body_in_message_for_every_method(
+        self, onshape_client, mock_httpx_client, method
+    ):
+        response = self._error_response(400, "BTWeirdStringValueException at parameters[0]")
+        getattr(mock_httpx_client, "get" if method == "get_raw" else method).return_value = (
+            response
+        )
+
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            await getattr(onshape_client, method)("/api/test")
+
+        assert "400" in str(exc.value)
+        assert "BTWeirdStringValueException at parameters[0]" in str(exc.value)
+
+    @pytest.mark.asyncio
+    async def test_body_truncated_to_1000_chars(self, onshape_client, mock_httpx_client):
+        mock_httpx_client.get.return_value = self._error_response(500, "x" * 5000)
+
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            await onshape_client.get("/api/test")
+
+        assert "x" * 1000 in str(exc.value)
+        assert "x" * 1001 not in str(exc.value)

@@ -7,6 +7,20 @@ from pydantic import BaseModel
 from loguru import logger
 
 
+def _raise_for_status(response: httpx.Response, method: str, url: str) -> None:
+    """Raise HTTPStatusError on 4xx/5xx, with Onshape's response body in the message.
+
+    `Response.raise_for_status()` reports only the status line; Onshape's
+    diagnosis (which parameter it choked on) is in the body.
+    """
+    if response.status_code >= 400:
+        raise httpx.HTTPStatusError(
+            f"HTTP {response.status_code} from {method} {url}: {response.text[:1000]}",
+            request=response.request,
+            response=response,
+        )
+
+
 class OnshapeCredentials(BaseModel):
     """Onshape API credentials."""
 
@@ -113,7 +127,7 @@ class OnshapeClient:
         self._ensure_client()
         logger.debug(f"GET {url} with params: {self._sanitize_for_logging(params)}")
         response = await self._client.get(url, params=params, headers=headers)
-        response.raise_for_status()
+        _raise_for_status(response, "GET", url)
         result = response.json()
         logger.debug(f"GET {url} response: {self._sanitize_for_logging(result, max_length=500)}")
         return result
@@ -148,7 +162,7 @@ class OnshapeClient:
         response = await self._client.get(
             url, params=params, headers=headers, follow_redirects=follow_redirects
         )
-        response.raise_for_status()
+        _raise_for_status(response, "GET", url)
         logger.debug(f"GET (raw) {url} returned {len(response.content)} bytes")
         return response.content
 
@@ -192,7 +206,7 @@ class OnshapeClient:
                     f"POST {url} failed with status {response.status_code}: {response.text[:500]}"
                 )
 
-        response.raise_for_status()
+        _raise_for_status(response, "POST", url)
         if not response.content:
             logger.debug(f"POST {url} returned empty body (status {response.status_code})")
             return {}
@@ -218,7 +232,7 @@ class OnshapeClient:
 
         self._ensure_client()
         response = await self._client.delete(url, params=params, headers=headers)
-        response.raise_for_status()
+        _raise_for_status(response, "DELETE", url)
         if not response.content:
             return {}
         return response.json()
