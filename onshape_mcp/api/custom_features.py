@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 from loguru import logger
 
@@ -234,6 +235,7 @@ class CustomFeatureManager:
         feature_name: str,
         parameters: Optional[List[Dict[str, Any]]] = None,
         fs_element_name: Optional[str] = None,
+        keep_failed: bool = False,
     ) -> Dict[str, Any]:
         """End-to-end: create a fresh FS element, write the source, and
         instantiate the feature. Returns a dict carrying both the regen
@@ -244,11 +246,67 @@ class CustomFeatureManager:
         with `FeatureScript <version>;` and export a `defineFeature(...)` with
         a top-level name equal to `feature_type`. The worked example in the
         tool description shows the minimum boilerplate.
+
+        Rollback: when the instantiated feature ends in ERROR, the feature
+        and the Feature Studio element this call created are deleted, so the
+        Part Studio is left as it was (an ERROR feature can still leave the
+        bodies its earlier ops built). Pass `keep_failed=True` to keep both
+        for debugging. A source that does not compile also deletes its
+        Feature Studio unless `keep_failed`. The result dict then carries
+        `rolled_back` (the feature was deleted), `feature_studio_deleted` and
+        `rollback_errors` (list of strings; an API key without delete
+        permission cannot remove the Feature Studio, and says so here).
         """
         fs_name = fs_element_name or f"ClaudeFS_{feature_type}"
         fs_eid = await self.create_feature_studio(
             document_id, workspace_id, fs_name
         )
+        try:
+            return await self._upload_and_instantiate(
+                document_id,
+                workspace_id,
+                part_studio_element_id,
+                fs_eid=fs_eid,
+                feature_type=feature_type,
+                feature_script=feature_script,
+                feature_name=feature_name,
+                parameters=parameters,
+                keep_failed=keep_failed,
+            )
+        except BaseException:
+            # Compile failure, upload failure, bad parameter, HTTP error:
+            # nothing was instantiated, so the Feature Studio is the only
+            # leftover. (A failed delete must not mask the original error.)
+            if not keep_failed:
+                try:
+                    await self.delete_feature_studio(
+                        document_id, workspace_id, fs_eid
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"could not delete Feature Studio {fs_eid}: {e}")
+            raise
+
+    async def delete_feature_studio(
+        self, document_id: str, workspace_id: str, fs_element_id: str
+    ) -> None:
+        """Delete a Feature Studio element from a workspace."""
+        await self.client.delete(
+            f"/api/v9/elements/d/{document_id}/w/{workspace_id}/e/{fs_element_id}"
+        )
+
+    async def _upload_and_instantiate(
+        self,
+        document_id: str,
+        workspace_id: str,
+        part_studio_element_id: str,
+        *,
+        fs_eid: str,
+        feature_type: str,
+        feature_script: str,
+        feature_name: str,
+        parameters: Optional[List[Dict[str, Any]]],
+        keep_failed: bool,
+    ) -> Dict[str, Any]:
         upload_resp = await self.upload_fs_source(
             document_id, workspace_id, fs_eid, feature_script
         )
@@ -285,7 +343,7 @@ class CustomFeatureManager:
         if not source_microversion:
             raise RuntimeError(
                 f"Could not extract sourceMicroversionId from featurespecs. "
-                f"Spec entry keys: {list(msg.keys())}; upload_resp keys: "
+                f"Spec entry keys: {list(target_spec.keys())}; upload_resp keys: "
                 f"{list(upload_resp.keys())}"
             )
 
@@ -328,11 +386,39 @@ class CustomFeatureManager:
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"FS body re-eval enrichment failed: {e}")
 
+        rolled_back = False
+        studio_deleted = False
+        rollback_errors: List[str] = []
+        if apply_result.status == "ERROR" and not keep_failed:
+            # An ERROR feature can leave the bodies its earlier ops built,
+            # which later qEverything queries then sweep up. Remove the
+            # feature, then the Feature Studio nothing references any more.
+            try:
+                await self.client.delete(
+                    f"/api/v9/partstudios/d/{document_id}/w/{workspace_id}"
+                    f"/e/{part_studio_element_id}/features/featureid/"
+                    f"{quote(apply_result.feature_id, safe='')}"
+                )
+                rolled_back = True
+            except Exception as e:  # noqa: BLE001
+                rollback_errors.append(f"delete feature {apply_result.feature_id}: {e}")
+            if rolled_back:
+                try:
+                    await self.delete_feature_studio(
+                        document_id, workspace_id, fs_eid
+                    )
+                    studio_deleted = True
+                except Exception as e:  # noqa: BLE001
+                    rollback_errors.append(f"delete Feature Studio {fs_eid}: {e}")
+
         return {
             "apply_result": apply_result,
             "fs_element_id": fs_eid,
             "source_microversion_id": source_microversion,
             "fs_library_version": specs.get("libraryVersion"),
+            "rolled_back": rolled_back,
+            "feature_studio_deleted": studio_deleted,
+            "rollback_errors": rollback_errors,
         }
 
 
@@ -351,6 +437,30 @@ def _build_namespace(fs_element_id: str, source_microversion_id: str) -> str:
     `e::{eid}::m::{mv}` were all wrong.
     """
     return f"e{fs_element_id}::m{source_microversion_id}"
+
+
+_TRUE_STRINGS = {"true", "t", "yes", "y", "1", "on"}
+_FALSE_STRINGS = {"false", "f", "no", "n", "0", "off", ""}
+
+
+def _to_bool(pid: str, value: Any) -> bool:
+    """Coerce a boolean parameter value, reading strings by their meaning.
+
+    `bool("false")` is True, which silently bound a false flag as true when a
+    caller passed the string; strings are therefore parsed, and an
+    unrecognized one raises instead of guessing.
+    """
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_STRINGS:
+            return True
+        if text in _FALSE_STRINGS:
+            return False
+        raise ValueError(
+            f"boolean parameter {pid!r} got unrecognized string {value!r}; "
+            "use true or false"
+        )
+    return bool(value)
 
 
 def _to_onshape_parameter(param: Dict[str, Any]) -> Dict[str, Any]:
@@ -388,7 +498,7 @@ def _to_onshape_parameter(param: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "btType": "BTMParameterBoolean-144",
             "parameterId": pid,
-            "value": bool(value),
+            "value": _to_bool(pid, value),
         }
     if ptype == "real":
         return {

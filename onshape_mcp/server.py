@@ -2308,7 +2308,11 @@ async def list_tools() -> list[Tool]:
                 "```\n"
                 "`parameters` is a list of `{id, type, value}` dicts to bind "
                 "precondition variables. type ∈ {quantity, string, boolean, real}. "
-                "For quantity, value is a unit-tagged string like \"25 mm\" or \"0.5 in\"."
+                "For quantity, value is a unit-tagged string like \"25 mm\" or \"0.5 in\".\n\n"
+                "On failure: a feature that ends in ERROR is rolled back (the feature and "
+                "the Feature Studio made for this call are deleted) and the result has "
+                "ok:false, the error, rolled_back:true and feature_studio_deleted. Pass keepFailed:true to keep "
+                "the failed feature for debugging."
             ),
             inputSchema={
                 "type": "object",
@@ -2347,6 +2351,16 @@ async def list_tools() -> list[Tool]:
                     "fsElementName": {
                         "type": "string",
                         "description": "Optional name for the Feature Studio element that carries the source. Defaults to ClaudeFS_<featureType>.",
+                    },
+                    "keepFailed": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Debugging switch. By default a feature that ends in ERROR is "
+                            "rolled back: the feature and the Feature Studio created for "
+                            "this call are deleted, so no orphan bodies remain. Set true to "
+                            "keep both and inspect them."
+                        ),
                     },
                 },
                 "required": [
@@ -5376,6 +5390,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 feature_name=arguments["featureName"],
                 parameters=arguments.get("parameters"),
                 fs_element_name=arguments.get("fsElementName"),
+                keep_failed=bool(arguments.get("keepFailed", False)),
             )
             apply = out["apply_result"]
             payload = {
@@ -5387,8 +5402,19 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 "error_message": apply.error_message,
                 "fs_element_id": out["fs_element_id"],
                 "source_microversion_id": out.get("source_microversion_id"),
+                "rolled_back": out.get("rolled_back", False),
+                "feature_studio_deleted": out.get("feature_studio_deleted", False),
                 "tool": "write_featurescript_feature",
             }
+            if out.get("rollback_errors"):
+                payload["rollback_errors"] = out["rollback_errors"]
+            if out.get("rolled_back"):
+                payload["note"] = (
+                    "The feature ended in ERROR, so it was deleted (rolled back) "
+                    "along with the Feature Studio created for this call; any "
+                    "step that failed is listed in rollback_errors. Pass "
+                    "keepFailed=true to keep them for debugging."
+                )
             return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
         except httpx.HTTPStatusError as e:
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
