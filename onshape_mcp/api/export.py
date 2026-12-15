@@ -1,6 +1,8 @@
 """Export and translation management for Onshape."""
 
 import asyncio
+import re
+import struct
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -27,6 +29,47 @@ FORMAT_EXTENSIONS = {
     "DXF": "dxf",
     "PDF": "pdf",
 }
+
+
+def ensure_extension(filename: str, format_name: str) -> str:
+    """Append the format's file extension unless `filename` already has it.
+
+    Onshape names a translation result after the element ("Part Studio 1"),
+    with no extension, so the saved file would not open by double-click.
+    """
+    ext = FORMAT_EXTENSIONS.get(format_name.upper(), format_name.lower())
+    if filename.lower().endswith(f".{ext}"):
+        return filename
+    return f"{filename}.{ext}"
+
+
+_STL_FACET = re.compile(
+    rb"facet\s+normal\s+(\S+)\s+(\S+)\s+(\S+)\s+outer\s+loop"
+    rb"\s+vertex\s+(\S+)\s+(\S+)\s+(\S+)"
+    rb"\s+vertex\s+(\S+)\s+(\S+)\s+(\S+)"
+    rb"\s+vertex\s+(\S+)\s+(\S+)\s+(\S+)\s+endloop"
+)
+
+
+def ascii_stl_to_binary(data: bytes, scale: float = 1.0) -> bytes:
+    """Convert an ASCII STL to binary, scaling vertex coordinates.
+
+    Onshape's translation endpoint only writes ASCII STL in meters, so the
+    assembly export (which has no synchronous STL endpoint) converts here:
+    `scale=1000` turns meters into millimeters. Normals are unit vectors and
+    are left alone. Returns `data` unchanged if it is not ASCII STL.
+    """
+    if not data.lstrip()[:5].lower() == b"solid" or b"facet" not in data[:1000]:
+        return data
+    facets = _STL_FACET.findall(data)
+    out = bytearray(b"Onshape STL converted to binary".ljust(80, b"\x00"))
+    out += struct.pack("<I", len(facets))
+    for f in facets:
+        v = [float(x) for x in f]
+        for i in range(3, 12):
+            v[i] *= scale
+        out += struct.pack("<12fH", *v, 0)
+    return bytes(out)
 
 
 @dataclass
@@ -126,6 +169,47 @@ class ExportManager:
             "storeInDocument": False,
         }
         return await self.client.post(path, data=data)
+
+    async def _download_stl(
+        self,
+        kind: str,
+        document_id: str,
+        workspace_id: str,
+        element_id: str,
+        part_id: Optional[str],
+    ) -> TranslationResult:
+        """Fetch a binary STL in millimeters from the synchronous STL endpoint.
+
+        The translation endpoint writes ASCII STL in meters and has no
+        parameter for either; the synchronous endpoint takes `units` and
+        `mode` query parameters. `kind` is "partstudios" or "assemblies".
+        """
+        path = (
+            f"/api/v6/{kind}/d/{document_id}/w/{workspace_id}"
+            f"/e/{element_id}/stl"
+        )
+        params: Dict[str, Any] = {"units": "millimeter", "mode": "binary"}
+        if part_id:
+            params["partIds"] = part_id
+        try:
+            data = await self.client.get_raw_authed(path, params=params)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("STL export failed")
+            return TranslationResult(
+                ok=False,
+                state="FAILED",
+                translation_id="",
+                format_name="STL",
+                error_message=f"STL export failed: {e}",
+            )
+        return TranslationResult(
+            ok=True,
+            state="DONE",
+            translation_id="",
+            format_name="STL",
+            data=data,
+            filename=ensure_extension(element_id, "STL"),
+        )
 
     async def get_translation_status(
         self,
@@ -265,10 +349,9 @@ class ExportManager:
                 raw=status,
             )
 
-        filename = (
-            status.get("resultFilename")
-            or status.get("name")
-            or f"{translation_id}.{FORMAT_EXTENSIONS.get(fmt, fmt.lower())}"
+        filename = ensure_extension(
+            status.get("resultFilename") or status.get("name") or translation_id,
+            fmt,
         )
 
         return TranslationResult(
@@ -299,12 +382,17 @@ class ExportManager:
             element_id: Part Studio element ID
             format_name: Export format
             part_id: Optional specific part ID
-            timeout_seconds: Polling budget
+            timeout_seconds: Polling budget (ignored for STL, which is
+                fetched synchronously)
             poll_interval_seconds: Poll cadence
 
         Returns:
             TranslationResult with either bytes or an error.
         """
+        if format_name.upper() == "STL":
+            return await self._download_stl(
+                "partstudios", document_id, workspace_id, element_id, part_id
+            )
         start = await self.export_part_studio(
             document_id, workspace_id, element_id, format_name, part_id
         )
@@ -338,7 +426,12 @@ class ExportManager:
         timeout_seconds: float = 120.0,
         poll_interval_seconds: float = 1.0,
     ) -> TranslationResult:
-        """Start an Assembly export, poll to DONE, and download the bytes."""
+        """Start an Assembly export, poll to DONE, and download the bytes.
+
+        Assemblies have no synchronous STL endpoint, and the translation
+        endpoint writes ASCII STL in meters with no parameter to change that,
+        so STL results are converted here to binary millimeters.
+        """
         start = await self.export_assembly(
             document_id, workspace_id, element_id, format_name
         )
@@ -355,10 +448,13 @@ class ExportManager:
                 ),
                 raw=start,
             )
-        return await self.wait_for_translation(
+        result = await self.wait_for_translation(
             translation_id,
             source_document_id=document_id,
             format_name=format_name,
             timeout_seconds=timeout_seconds,
             poll_interval_seconds=poll_interval_seconds,
         )
+        if result.ok and result.data is not None and format_name.upper() == "STL":
+            result.data = ascii_stl_to_binary(result.data, scale=1000.0)
+        return result

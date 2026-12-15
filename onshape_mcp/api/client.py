@@ -166,6 +166,52 @@ class OnshapeClient:
         logger.debug(f"GET (raw) {url} returned {len(response.content)} bytes")
         return response.content
 
+    async def get_raw_authed(
+        self,
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+        max_redirects: int = 5,
+    ) -> bytes:
+        """Raw GET that keeps the Authorization header across Onshape redirects.
+
+        Endpoints such as the synchronous Part Studio STL export answer 307
+        with a Location on a different Onshape host (a regional export
+        server). httpx drops Authorization on a cross-origin redirect, so the
+        export server rejects the follow-up with 401. This follows redirects
+        by hand and re-sends the header only to `*.onshape.com` hosts.
+
+        Args:
+            path: API endpoint path
+            params: Query parameters for the first request
+            max_redirects: Redirect hops to follow before giving up
+
+        Returns:
+            Raw response bytes
+        """
+        from urllib.parse import urlparse
+
+        url = f"{self.base_url}{path}"
+        headers = {"Authorization": self._get_auth_header()}
+        self._ensure_client()
+        for _ in range(max_redirects + 1):
+            logger.debug(f"GET (raw, authed) {url}")
+            response = await self._client.get(
+                url, params=params, headers=headers, follow_redirects=False
+            )
+            params = None
+            location = response.headers.get("location")
+            if response.status_code in (301, 302, 303, 307, 308) and location:
+                url = str(response.url.join(location))
+                parsed = urlparse(url)
+                host = parsed.hostname or ""
+                on_onshape = host == "onshape.com" or host.endswith(".onshape.com")
+                if parsed.scheme != "https" or not on_onshape:
+                    headers = {}
+                continue
+            _raise_for_status(response, "GET", url)
+            return response.content
+        raise RuntimeError(f"Too many redirects fetching {path}")
+
     async def post(
         self,
         path: str,

@@ -78,7 +78,7 @@ class TestRevolveBuilder:
             revolve.build()
 
     def test_build_structure(self):
-        revolve = RevolveBuilder(name="TestRevolve", sketch_feature_id="sketch1")
+        revolve = RevolveBuilder(name="TestRevolve", sketch_feature_id="sketch1", axis_feature_id="ax1")
         result = revolve.build()
 
         assert result["btType"] == "BTFeatureDefinitionCall-1406"
@@ -88,7 +88,7 @@ class TestRevolveBuilder:
         assert feature["name"] == "TestRevolve"
 
     def test_build_entities_parameter(self):
-        revolve = RevolveBuilder(sketch_feature_id="sketch1")
+        revolve = RevolveBuilder(sketch_feature_id="sketch1", axis_feature_id="ax1")
         result = revolve.build()
         params = result["feature"]["parameters"]
 
@@ -96,16 +96,32 @@ class TestRevolveBuilder:
         assert entities["queries"][0]["btType"] == "BTMIndividualSketchRegionQuery-140"
         assert "sketch1" in entities["queries"][0]["queryString"]
 
-    def test_build_axis_mapping(self):
-        for axis, expected in [("X", "RIGHT"), ("Y", "TOP"), ("Z", "FRONT")]:
-            revolve = RevolveBuilder(sketch_feature_id="s1", axis=axis)
-            result = revolve.build()
-            params = result["feature"]["parameters"]
-            axis_param = next(p for p in params if p["parameterId"] == "axis")
-            assert expected in axis_param["queries"][0]["queryString"]
+    def test_build_axis_from_sketch_line(self):
+        revolve = RevolveBuilder(sketch_feature_id="s1", axis_feature_id="ax1")
+        params = revolve.build()["feature"]["parameters"]
+        axis_param = next(p for p in params if p["parameterId"] == "axis")
+        query = axis_param["queries"][0]
+        assert query["deterministicIds"] == []
+        assert 'qCreatedBy(makeId("ax1"), EntityType.EDGE)' in query["queryString"]
+        # The old datum-plane query selected the plane's boundary edges.
+        assert "FRONT" not in query["queryString"]
+
+    def test_build_axis_from_edge_id(self):
+        revolve = RevolveBuilder(
+            sketch_feature_id="s1", axis_edge_id="EDGE1", axis_feature_id="ax1"
+        )
+        params = revolve.build()["feature"]["parameters"]
+        axis_param = next(p for p in params if p["parameterId"] == "axis")
+        assert axis_param["queries"][0]["deterministicIds"] == ["EDGE1"]
+        assert axis_param["queries"][0]["queryString"] == ""
+
+    def test_build_requires_axis_reference(self):
+        revolve = RevolveBuilder(sketch_feature_id="s1", axis="Z")
+        with pytest.raises(ValueError, match="axis"):
+            revolve.build()
 
     def test_build_angle_without_variable(self):
-        revolve = RevolveBuilder(sketch_feature_id="s1", angle=180.0)
+        revolve = RevolveBuilder(sketch_feature_id="s1", angle=180.0, axis_feature_id="ax1")
         result = revolve.build()
         params = result["feature"]["parameters"]
 
@@ -114,7 +130,7 @@ class TestRevolveBuilder:
         assert angle_param["value"] == 180.0
 
     def test_build_angle_with_variable(self):
-        revolve = RevolveBuilder(sketch_feature_id="s1")
+        revolve = RevolveBuilder(sketch_feature_id="s1", axis_feature_id="ax1")
         revolve.set_angle(90.0, variable_name="a")
         result = revolve.build()
         params = result["feature"]["parameters"]
@@ -124,14 +140,14 @@ class TestRevolveBuilder:
 
     def test_build_operation_types(self):
         for op in RevolveType:
-            revolve = RevolveBuilder(sketch_feature_id="s1", operation_type=op)
+            revolve = RevolveBuilder(sketch_feature_id="s1", operation_type=op, axis_feature_id="ax1")
             result = revolve.build()
             params = result["feature"]["parameters"]
             op_param = next(p for p in params if p["parameterId"] == "operationType")
             assert op_param["value"] == op.value
 
     def test_build_opposite_direction(self):
-        revolve = RevolveBuilder(sketch_feature_id="s1")
+        revolve = RevolveBuilder(sketch_feature_id="s1", axis_feature_id="ax1")
         revolve.set_opposite_direction(True)
         result = revolve.build()
         params = result["feature"]["parameters"]
