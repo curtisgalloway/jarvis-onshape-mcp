@@ -1,9 +1,11 @@
 """Unit tests for Export manager."""
 
+import struct
+
 import pytest
 from unittest.mock import AsyncMock, patch
 
-from onshape_mcp.api.export import ExportManager, TranslationResult
+from onshape_mcp.api.export import ExportManager, TranslationResult, ensure_extension
 
 
 class TestExportManager:
@@ -351,13 +353,14 @@ class TestTranslationPipeline:
             document_id="docSRC",
             workspace_id="wsSRC",
             element_id="elSRC",
-            format_name="STL",
+            format_name="STEP",
             poll_interval_seconds=0.01,
         )
 
         assert result.ok is True
-        assert result.format_name == "STL"
+        assert result.format_name == "STEP"
         assert result.data == b"solid\n"
+        assert result.filename.endswith(".step")
         # Assembly path was hit (not part studio).
         post_path = onshape_client.post.call_args[0][0]
         assert "/assemblies/" in post_path
@@ -379,3 +382,85 @@ class TestTranslationPipeline:
         assert result.ok is False
         assert result.translation_id == ""
         assert "did not return a translation id" in (result.error_message or "")
+
+
+class TestStlExport:
+    """STL goes through the synchronous endpoint: binary, millimeters."""
+
+    @pytest.fixture
+    def export_manager(self, onshape_client):
+        return ExportManager(onshape_client)
+
+    @pytest.mark.asyncio
+    async def test_part_studio_stl_requests_binary_millimeters(
+        self, export_manager, onshape_client
+    ):
+        onshape_client.post = AsyncMock()
+        onshape_client.get_raw_authed = AsyncMock(return_value=b"\x00" * 84)
+
+        result = await export_manager.export_part_studio_and_download(
+            "docSRC", "wsSRC", "elSRC", format_name="STL", part_id="JHD"
+        )
+
+        assert result.ok is True
+        assert result.format_name == "STL"
+        assert result.filename.endswith(".stl")
+        onshape_client.post.assert_not_called()
+        path = onshape_client.get_raw_authed.call_args[0][0]
+        assert path == "/api/v6/partstudios/d/docSRC/w/wsSRC/e/elSRC/stl"
+        params = onshape_client.get_raw_authed.call_args[1]["params"]
+        assert params == {"units": "millimeter", "mode": "binary", "partIds": "JHD"}
+
+    @pytest.mark.asyncio
+    async def test_assembly_stl_converted_to_binary_millimeters(
+        self, export_manager, onshape_client
+    ):
+        ascii_stl = (
+            b"solid a\nfacet normal 0 0 1\nouter loop\n"
+            b"vertex 0 0 0\nvertex 0.01 0 0\nvertex 0 0.02 0\n"
+            b"endloop\nendfacet\nendsolid a\n"
+        )
+        onshape_client.post = AsyncMock(
+            return_value={"id": "tA", "requestState": "ACTIVE"}
+        )
+        onshape_client.get = AsyncMock(
+            return_value={
+                "id": "tA",
+                "requestState": "DONE",
+                "resultExternalDataIds": ["extA"],
+                "name": "Asm",
+            }
+        )
+        onshape_client.get_raw = AsyncMock(return_value=ascii_stl)
+
+        result = await export_manager.export_assembly_and_download(
+            "docSRC", "wsSRC", "elSRC", format_name="STL", poll_interval_seconds=0.01
+        )
+
+        assert result.ok is True
+        assert result.filename == "Asm.stl"
+        assert struct.unpack("<I", result.data[80:84])[0] == 1
+        vals = struct.unpack("<12fH", result.data[84:134])
+        assert vals[3:12] == pytest.approx((0, 0, 0, 10, 0, 0, 0, 20, 0))
+
+    @pytest.mark.asyncio
+    async def test_stl_failure_returns_error_result(
+        self, export_manager, onshape_client
+    ):
+        onshape_client.get_raw_authed = AsyncMock(side_effect=RuntimeError("boom"))
+
+        result = await export_manager.export_part_studio_and_download(
+            "docSRC", "wsSRC", "elSRC", format_name="STL"
+        )
+
+        assert result.ok is False
+        assert "boom" in result.error_message
+
+
+class TestEnsureExtension:
+    def test_appends_missing_extension(self):
+        assert ensure_extension("Part Studio 1", "STEP") == "Part Studio 1.step"
+        assert ensure_extension("Part Studio 1", "PARASOLID") == "Part Studio 1.x_t"
+
+    def test_keeps_existing_extension(self):
+        assert ensure_extension("part.STL", "STL") == "part.STL"
