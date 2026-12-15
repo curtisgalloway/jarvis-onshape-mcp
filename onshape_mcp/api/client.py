@@ -202,8 +202,10 @@ class OnshapeClient:
             location = response.headers.get("location")
             if response.status_code in (301, 302, 303, 307, 308) and location:
                 url = str(response.url.join(location))
-                host = urlparse(url).hostname or ""
-                if not (host == "onshape.com" or host.endswith(".onshape.com")):
+                parsed = urlparse(url)
+                host = parsed.hostname or ""
+                on_onshape = host == "onshape.com" or host.endswith(".onshape.com")
+                if parsed.scheme != "https" or not on_onshape:
                     headers = {}
                 continue
             _raise_for_status(response, "GET", url)
