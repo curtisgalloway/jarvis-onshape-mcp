@@ -277,3 +277,36 @@ async def test_update_reports_post_error_status(onshape_client):
     assert result.ok is False
     assert result.status == "ERROR"
     assert "positive" in (result.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_update_unknown_parameter_lists_actual_parameter_ids(onshape_client):
+    """Wrong parameterId (issue #6: `value` vs `lengthValue`) fails loudly,
+    names the bad id, lists the feature's real ids, and never POSTs."""
+    feature = {
+        "btType": "BTMFeature-134",
+        "featureId": "fId",
+        "featureType": "assignVariable",
+        "name": "v",
+        "parameters": [
+            {"btType": "BTMParameterString-149", "parameterId": "name", "value": "x"},
+            {
+                "btType": "BTMParameterQuantity-147",
+                "parameterId": "lengthValue",
+                "expression": "1 mm",
+                "value": 1.0,
+            },
+        ],
+    }
+    onshape_client.get = AsyncMock(return_value={"features": [feature]})
+    onshape_client.post = AsyncMock()
+    with pytest.raises(ValueError) as exc:
+        await update_feature_params_and_check(
+            onshape_client, "d", "w", "e", "fId",
+            [{"parameterId": "lengthValue", "expression": "2 mm"},
+             {"parameterId": "value", "expression": "3 mm"}],
+        )
+    message = str(exc.value)
+    assert "'value'" in message
+    assert "lengthValue" in message and "name" in message
+    onshape_client.post.assert_not_called()
