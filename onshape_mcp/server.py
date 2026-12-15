@@ -40,6 +40,7 @@ from .api.entities import EntityManager
 from .api.describe import DescribeManager
 from .api.measurements import MeasurementManager
 from .api.custom_features import CustomFeatureManager, DEFAULT_FS_VERSION
+from .api.build_part import BuildPartManager, reply_json as _build_part_json
 from .api.drawing_ocr import callouts_to_dict, extract_callouts
 from .api.rendering import (
     ShadedViewManager,
@@ -178,6 +179,7 @@ entity_manager = EntityManager(client)
 measurement_manager = MeasurementManager(client)
 describe_manager = DescribeManager(client)
 custom_feature_manager = CustomFeatureManager(client)
+build_part_manager = BuildPartManager(client, custom_feature_manager, shaded_view_manager)
 
 
 @app.list_tools()
@@ -2338,6 +2340,72 @@ async def list_tools() -> list[Tool]:
                     "documentId", "workspaceId", "elementId",
                     "featureType", "featureScript", "featureName",
                 ],
+            },
+        ),
+        Tool(
+            name="build_part",
+            description=(
+                "OpenSCAD-style parts in ONE call: describe a solid as a JSON CSG tree and it is "
+                "built as a single FeatureScript custom feature in the Part Studio. Calling again "
+                "with the same `name` rebuilds that feature in place (no feature-tree growth). The "
+                "reply gives each part's volume (mm^3) and bounding box (mm) so you can check the "
+                "size, plus iso/top renders. Failures name the node path and leave nothing behind. "
+                "Units: mm and degrees, Z up. Primitives start at the origin corner unless "
+                "center:true. Any number may be an expression string using `params` names, "
+                "+ - * / ** %, min max abs sqrt sin cos tan (degrees), pi.\n\n"
+                "Each node is an object with exactly one type key (plus optional \"id\"). Nodes:\n"
+                "- 3D: box{size[3],center}, rounded_box{size,r,edges:vertical|all,center}, "
+                "cylinder{h,r|d,r2|d2 (cone),center}, sphere{r|d}\n"
+                "- 2D (only inside extrude): rect{size[2],center,at}, rounded_rect{size,r,center,at}, "
+                "circle{r|d,at}, polygon{points[[x,y]..]}; extrude{h,child:<2D node or list>,center}\n"
+                "- transforms: translate{v[3],child}, rotate{a[3] (X then Y then Z),child}, "
+                "mirror{normal[3],child,keep}\n"
+                "- booleans (lists): union[..], difference[first, ...subtract], intersection[..]\n"
+                "- finishing: fillet{r,edges,child}, chamfer{d,edges,child}; edges = all | vertical | "
+                "top | bottom | top_outer | bottom_outer (no edge ids needed)\n"
+                "- patterns: grid{count[nx,ny,nz],step[dx,dy,dz],child}, "
+                "circular{count,angle:360,child} (about Z through the origin)\n"
+                "- hole{d,depth (default through),cbore_d+cbore_depth | csink_d}: a tool pointing "
+                "down -Z from its origin; translate it to the surface and subtract it.\n\n"
+                "Example: 60x40x10 plate, r=4 corners, four 3.2 mm corner holes inset 6 mm:\n"
+                '{"name":"plate","params":{"w":60,"d":40,"t":10,"inset":6},"parts":{"plate":'
+                '{"difference":[{"rounded_box":{"size":["w","d","t"],"r":4}},'
+                '{"translate":{"v":["inset","inset","t"],"child":{"grid":{"count":[2,2],'
+                '"step":["w-2*inset","d-2*inset"],"child":{"hole":{"d":3.2}}}}}}]}}}'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Target Part Studio element ID"},
+                    "name": {
+                        "type": "string",
+                        "description": "Build name; also the feature name. The same name rebuilds in place.",
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "Named numbers or expression strings, usable in any numeric field. Later entries may use earlier ones.",
+                        "additionalProperties": {"type": ["number", "string"]},
+                    },
+                    "parts": {
+                        "type": "object",
+                        "description": "Part name -> CSG node tree. One entry per output part.",
+                        "additionalProperties": {"type": "object"},
+                    },
+                    "render": {"type": "boolean", "default": True, "description": "Include iso + top renders."},
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Validate and return the generated FeatureScript; call no API and change nothing.",
+                    },
+                    "keep_failed": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "On an error, keep the failed feature for debugging instead of rolling back.",
+                    },
+                },
+                "required": ["documentId", "workspaceId", "elementId", "name", "parts"],
             },
         ),
     ]
@@ -5379,6 +5447,37 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
         except Exception as e:
             logger.exception("write_featurescript_feature failed")
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "build_part":
+        try:
+            reply = await build_part_manager.build(
+                arguments["documentId"],
+                arguments["workspaceId"],
+                arguments["elementId"],
+                arguments["name"],
+                arguments.get("params"),
+                arguments["parts"],
+                render=bool(arguments.get("render", True)),
+                dry_run=bool(arguments.get("dry_run", False)),
+                keep_failed=bool(arguments.get("keep_failed", False)),
+            )
+            out: list[TextContent | ImageContent] = [
+                TextContent(type="text", text=_build_part_json({**reply, "tool": name}))
+            ]
+            for img in reply.get("images") or []:
+                out.append(
+                    ImageContent(
+                        type="image",
+                        data=base64.b64encode(get_image(img["image_id"])).decode("ascii"),
+                        mimeType="image/png",
+                    )
+                )
+            return out
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except Exception as e:
+            logger.exception("build_part failed")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
 
     else:

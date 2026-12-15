@@ -104,9 +104,9 @@ name if it ends up a top-level part. Children are a node or a list.
 
 | Node | Fields |
 |---|---|
-| `rect` | `size: [x,y]`, `center: false` |
-| `rounded_rect` | `size`, `r`, `center: false` |
-| `circle` | `r` or `d` |
+| `rect` | `size: [x,y]`, `center: false`, `at: [x,y]` (offset, default origin) |
+| `rounded_rect` | `size`, `r`, `center: false`, `at` |
+| `circle` | `r` or `d`, `at` |
 | `polygon` | `points: [[x,y], ...]` |
 | `extrude` | `h`, `child: <2D node or list>`, `center: false` |
 
@@ -192,6 +192,28 @@ with exactly one solid body named by its key (`setProperty` NAME).
 
 Keep the generator pure (tree in, FS source and index map out) in
 `onshape_mcp/csg/`, so it is unit-testable without Onshape.
+
+## Implementation notes (2026-12-15, from live testing)
+
+- **Rebuild lookup.** The feature id is recorded in a trailing comment of the
+  uploaded source (`// build_part feature id: <id>`), so a rebuild reads the
+  Feature Studio `build_part: <name>` and updates the feature by id. It never
+  lists the Part Studio's features: that endpoint, and the featurescript
+  evaluate endpoint, are heavily rate limited on shared API keys. Onshape
+  ignores a client-chosen feature id on create, so the first build uploads
+  twice (the second upload writes the id).
+- **Error text.** Onshape exposes no error message for a failed custom
+  feature, and discards the bodies of a feature that ends in ERROR. The
+  generated source wraps each node in try/catch, and on a failure leaves a
+  small marker body named `bp-error bp@<node path>@ <message>` and reports a
+  WARNING (bodies survive a warning). The tool reads the marker from the part
+  list, then rolls back (deletes the feature, or restores the previous source
+  on a rebuild), so the marker never outlives the call. The reply reports
+  status ERROR.
+- **Parts and bbox** come from `/parts`, per-part `massproperties` and
+  `boundingboxes?tight=true`.
+- `difference` that removes nothing leaves the feature at INFO; the reply
+  warns and lists the difference nodes.
 
 ## Out of scope for v1
 
