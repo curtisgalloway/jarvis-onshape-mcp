@@ -119,7 +119,9 @@ class VariableManager:
         So this helper now GETs the current VS state, merges the incoming
         `variables` in by name (callers win for existing names), and POSTs
         the union. That gives callers upsert semantics without having to
-        track the VS state themselves. Pass `replace_all=True` if you
+        track the VS state themselves. Existing rows keep their position
+        (updated in place) and new names are appended at the end, because
+        Onshape evaluates top to bottom. Pass `replace_all=True` if you
         genuinely want the legacy wholesale-replace.
         """
         if not variables:
@@ -146,7 +148,11 @@ class VariableManager:
             return entry
 
         incoming = [_to_entry(v) for v in variables]
-        by_name: Dict[str, Dict[str, Any]] = {e["name"]: e for e in incoming}
+        incoming_by_name: Dict[str, Dict[str, Any]] = {e["name"]: e for e in incoming}
+        # Onshape evaluates a Variable Studio top to bottom, so existing rows
+        # keep their position (updated in place) and new names go at the end:
+        # a new derived variable then sits below the ones it references.
+        by_name: Dict[str, Dict[str, Any]] = {}
 
         if not replace_all:
             # Fetch current VS contents and seed with anything we aren't
@@ -161,12 +167,15 @@ class VariableManager:
                         row_name = row.get("name")
                         if not row_name or row_name in by_name:
                             continue
-                        by_name[row_name] = _to_entry(row)
+                        by_name[row_name] = incoming_by_name.get(row_name) or _to_entry(row)
             except Exception:  # noqa: BLE001
                 logger.warning(
                     "set_variables: could not fetch existing VS contents; "
                     "proceeding with caller's list only (legacy replace)"
                 )
+
+        for name, entry in incoming_by_name.items():
+            by_name.setdefault(name, entry)
 
         body = list(by_name.values())
         return await self.client.post(path, data=body)

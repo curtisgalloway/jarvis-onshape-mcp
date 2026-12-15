@@ -227,3 +227,79 @@ class TestVariableManager:
             )
 
         assert "Network error" in str(exc_info.value)
+
+
+class TestSetVariablesOrdering:
+    """set_variables keeps existing rows in place and appends new names."""
+
+    @pytest.fixture
+    def variable_manager(self, onshape_client):
+        return VariableManager(onshape_client)
+
+    @staticmethod
+    def _existing(*rows):
+        return [{"variables": [dict(name=n, type="LENGTH", expression=e) for n, e in rows]}]
+
+    @pytest.mark.asyncio
+    async def test_new_names_are_appended_after_existing(
+        self, variable_manager, onshape_client, sample_document_ids
+    ):
+        onshape_client.get = AsyncMock(
+            return_value=self._existing(("hole_d", "66 mm"), ("swivel_clear", "1 mm"))
+        )
+        onshape_client.post = AsyncMock(return_value={})
+
+        await variable_manager.set_variables(
+            sample_document_ids["document_id"],
+            sample_document_ids["workspace_id"],
+            sample_document_ids["element_id"],
+            [{"name": "plug_d", "expression": "#hole_d - #swivel_clear"}],
+        )
+
+        data = onshape_client.post.call_args[1]["data"]
+        assert [v["name"] for v in data] == ["hole_d", "swivel_clear", "plug_d"]
+
+    @pytest.mark.asyncio
+    async def test_existing_name_updated_in_place(
+        self, variable_manager, onshape_client, sample_document_ids
+    ):
+        onshape_client.get = AsyncMock(
+            return_value=self._existing(("a", "1 mm"), ("b", "2 mm"), ("c", "3 mm"))
+        )
+        onshape_client.post = AsyncMock(return_value={})
+
+        await variable_manager.set_variables(
+            sample_document_ids["document_id"],
+            sample_document_ids["workspace_id"],
+            sample_document_ids["element_id"],
+            [
+                {"name": "d", "expression": "4 mm"},
+                {"name": "b", "expression": "20 mm"},
+            ],
+        )
+
+        data = onshape_client.post.call_args[1]["data"]
+        assert [(v["name"], v["expression"]) for v in data] == [
+            ("a", "1 mm"),
+            ("b", "20 mm"),
+            ("c", "3 mm"),
+            ("d", "4 mm"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_replace_all_keeps_caller_order(
+        self, variable_manager, onshape_client, sample_document_ids
+    ):
+        onshape_client.get = AsyncMock(return_value=self._existing(("old", "1 mm")))
+        onshape_client.post = AsyncMock(return_value={})
+
+        await variable_manager.set_variables(
+            sample_document_ids["document_id"],
+            sample_document_ids["workspace_id"],
+            sample_document_ids["element_id"],
+            [{"name": "x", "expression": "1 mm"}, {"name": "y", "expression": "#x"}],
+            replace_all=True,
+        )
+
+        data = onshape_client.post.call_args[1]["data"]
+        assert [v["name"] for v in data] == ["x", "y"]
