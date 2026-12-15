@@ -1211,9 +1211,16 @@ async def list_tools() -> list[Tool]:
                 "  `line.start`, `line.end`, `circle.center`, `arc.center`\n"
                 "Supported types:\n"
                 "  Entity-ref only: HORIZONTAL, VERTICAL (LINES ONLY — not points), "
-                "COINCIDENT, TANGENT, CONCENTRIC, PARALLEL, PERPENDICULAR, EQUAL, MIDPOINT\n"
+                "COINCIDENT, TANGENT, CONCENTRIC, PARALLEL, PERPENDICULAR, EQUAL, "
+                "MIDPOINT (entities: [point, curve]; the point is a `point` entity or a "
+                "`line.start`-style sub-ref, the curve is a line/arc/circle id)\n"
                 "  Dimensioned: DIAMETER, RADIUS, DISTANCE (add `direction: HORIZONTAL|VERTICAL|MINIMUM`), "
-                "ANGLE (value in degrees by default — string \"90 deg\" / \"1.57 rad\" for explicit units)\n"
+                "ANGLE (value in degrees by default — string \"90 deg\" / \"1.57 rad\" for explicit units; "
+                "between two LINES, measured from the first line's direction to the second's, "
+                "counterclockwise by default. Optional `clockwise: true` reverses the sense and "
+                "`aligned: false` points the second line the opposite way (a 30 deg value lands it at 210 deg). The solver moves the "
+                "geometry to hit the value, so the seed angle does not pick the solution; these two "
+                "flags do)\n"
                 "  Binary pair: OFFSET (offset entity + master — pair it with a DISTANCE "
                 "constraint on the same two for the offset length)\n"
                 "Aliases: HORIZONTAL_DISTANCE → DISTANCE(direction=HORIZONTAL), "
@@ -1298,6 +1305,14 @@ async def list_tools() -> list[Tool]:
                                 "direction": {
                                     "type": "string",
                                     "enum": ["MINIMUM", "HORIZONTAL", "VERTICAL"],
+                                },
+                                "clockwise": {
+                                    "type": "boolean",
+                                    "description": "ANGLE only: measure clockwise instead of counterclockwise.",
+                                },
+                                "aligned": {
+                                    "type": "boolean",
+                                    "description": "ANGLE only (default true): measure to the second line's direction; false points the second line the opposite way.",
                                 },
                             },
                             "required": ["type"],
@@ -2293,7 +2308,11 @@ async def list_tools() -> list[Tool]:
                 "```\n"
                 "`parameters` is a list of `{id, type, value}` dicts to bind "
                 "precondition variables. type ∈ {quantity, string, boolean, real}. "
-                "For quantity, value is a unit-tagged string like \"25 mm\" or \"0.5 in\"."
+                "For quantity, value is a unit-tagged string like \"25 mm\" or \"0.5 in\".\n\n"
+                "On failure: a feature that ends in ERROR is rolled back (the feature and "
+                "the Feature Studio made for this call are deleted) and the result has "
+                "ok:false, the error, rolled_back:true and feature_studio_deleted. Pass keepFailed:true to keep "
+                "the failed feature for debugging."
             ),
             inputSchema={
                 "type": "object",
@@ -2332,6 +2351,16 @@ async def list_tools() -> list[Tool]:
                     "fsElementName": {
                         "type": "string",
                         "description": "Optional name for the Feature Studio element that carries the source. Defaults to ClaudeFS_<featureType>.",
+                    },
+                    "keepFailed": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Debugging switch. By default a feature that ends in ERROR is "
+                            "rolled back: the feature and the Feature Studio created for "
+                            "this call are deleted, so no orphan bodies remain. Set true to "
+                            "keep both and inspect them."
+                        ),
                     },
                 },
                 "required": [
@@ -5361,6 +5390,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 feature_name=arguments["featureName"],
                 parameters=arguments.get("parameters"),
                 fs_element_name=arguments.get("fsElementName"),
+                keep_failed=bool(arguments.get("keepFailed", False)),
             )
             apply = out["apply_result"]
             payload = {
@@ -5372,8 +5402,19 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 "error_message": apply.error_message,
                 "fs_element_id": out["fs_element_id"],
                 "source_microversion_id": out.get("source_microversion_id"),
+                "rolled_back": out.get("rolled_back", False),
+                "feature_studio_deleted": out.get("feature_studio_deleted", False),
                 "tool": "write_featurescript_feature",
             }
+            if out.get("rollback_errors"):
+                payload["rollback_errors"] = out["rollback_errors"]
+            if out.get("rolled_back"):
+                payload["note"] = (
+                    "The feature ended in ERROR, so it was deleted (rolled back) "
+                    "along with the Feature Studio created for this call; any "
+                    "step that failed is listed in rollback_errors. Pass "
+                    "keepFailed=true to keep them for debugging."
+                )
             return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
         except httpx.HTTPStatusError as e:
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
