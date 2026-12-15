@@ -359,6 +359,8 @@ async def edit_sketch(
                 value=spec.get("value"),
                 direction=spec.get("direction"),
                 constraint_id=spec.get("id"),
+                clockwise=spec.get("clockwise"),
+                aligned=spec.get("aligned"),
             )
         )
 

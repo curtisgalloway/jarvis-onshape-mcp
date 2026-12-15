@@ -1211,9 +1211,16 @@ async def list_tools() -> list[Tool]:
                 "  `line.start`, `line.end`, `circle.center`, `arc.center`\n"
                 "Supported types:\n"
                 "  Entity-ref only: HORIZONTAL, VERTICAL (LINES ONLY — not points), "
-                "COINCIDENT, TANGENT, CONCENTRIC, PARALLEL, PERPENDICULAR, EQUAL, MIDPOINT\n"
+                "COINCIDENT, TANGENT, CONCENTRIC, PARALLEL, PERPENDICULAR, EQUAL, "
+                "MIDPOINT (entities: [point, curve]; the point is a `point` entity or a "
+                "`line.start`-style sub-ref, the curve is a line/arc/circle id)\n"
                 "  Dimensioned: DIAMETER, RADIUS, DISTANCE (add `direction: HORIZONTAL|VERTICAL|MINIMUM`), "
-                "ANGLE (value in degrees by default — string \"90 deg\" / \"1.57 rad\" for explicit units)\n"
+                "ANGLE (value in degrees by default — string \"90 deg\" / \"1.57 rad\" for explicit units; "
+                "between two LINES, measured from the first line's direction to the second's, "
+                "counterclockwise by default. Optional `clockwise: true` reverses the sense and "
+                "`aligned: false` points the second line the opposite way (a 30 deg value lands it at 210 deg). The solver moves the "
+                "geometry to hit the value, so the seed angle does not pick the solution; these two "
+                "flags do)\n"
                 "  Binary pair: OFFSET (offset entity + master — pair it with a DISTANCE "
                 "constraint on the same two for the offset length)\n"
                 "Aliases: HORIZONTAL_DISTANCE → DISTANCE(direction=HORIZONTAL), "
@@ -1298,6 +1305,14 @@ async def list_tools() -> list[Tool]:
                                 "direction": {
                                     "type": "string",
                                     "enum": ["MINIMUM", "HORIZONTAL", "VERTICAL"],
+                                },
+                                "clockwise": {
+                                    "type": "boolean",
+                                    "description": "ANGLE only: measure clockwise instead of counterclockwise.",
+                                },
+                                "aligned": {
+                                    "type": "boolean",
+                                    "description": "ANGLE only (default true): measure to the second line's direction; false points the second line the opposite way.",
                                 },
                             },
                             "required": ["type"],
