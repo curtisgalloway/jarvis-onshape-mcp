@@ -230,3 +230,51 @@ def test_validate_rejects_unknown():
 def test_validate_strips_subpoint_on_lookup():
     # "tip.center" base is "tip", which IS known — no raise.
     validate_entity_refs(["tip.center"], known_entity_ids={"tip"})
+
+
+# -- external refs ("ext:<deterministicId>") --
+
+def test_ext_ref_serializes_as_external_query_list():
+    r = serialize("DISTANCE", entities=["ext:IB", "hole.center"], value="20 mm",
+                  direction="HORIZONTAL")
+    first = _param(r, "externalFirst")
+    assert first["btType"] == "BTMParameterQueryList-148"
+    assert first["queries"] == [
+        {"btType": "BTMIndividualQuery-138", "deterministicIds": ["IB"]}
+    ]
+    assert _param(r, "localSecond")["value"] == "hole.center"
+    assert not any(p.get("parameterId") == "localFirst" for p in r["parameters"])
+
+
+def test_ext_ref_second_position():
+    r = serialize("COINCIDENT", entities=["pt", "ext:IB"])
+    assert _param(r, "localFirst")["value"] == "pt"
+    assert _param(r, "externalSecond")["queries"][0]["deterministicIds"] == ["IB"]
+
+
+def test_ext_ref_validation_skipped():
+    validate_entity_refs(["ext:IB", "hub"], known_entity_ids={"hub"})
+
+
+def test_ext_ref_rejected_in_offset_slot():
+    with pytest.raises(ValueError, match="external refs"):
+        serialize("OFFSET", entities=["ext:IB", "hub"])
+
+
+# -- dotted entity ids --
+
+def test_validate_accepts_dotted_id_with_subpoint_suffix():
+    validate_entity_refs(
+        ["rect.1.bottom.start", "rect.1.bottom", "circle.1.center"],
+        known_entity_ids={"rect.1.bottom", "circle.1"},
+    )
+
+
+def test_validate_rejects_dotted_ref_with_unknown_prefix():
+    with pytest.raises(ValueError, match="rect.2.bottom.start"):
+        validate_entity_refs(["rect.2.bottom.start"], known_entity_ids={"rect.1.bottom"})
+
+
+def test_validate_rejects_partial_prefix_without_dot_boundary():
+    with pytest.raises(ValueError, match="rect.1.bottomX"):
+        validate_entity_refs(["rect.1.bottomX"], known_entity_ids={"rect.1.bottom"})

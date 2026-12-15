@@ -256,3 +256,22 @@ def test_merge_combined_diff_in_one_call():
     remaining_constraint_ids = {wire_entity_id(c) for c in mc}
     assert remaining_constraint_ids == {"coin_v2"}
     assert any(c.referenced == "line1" for c in cascaded)
+
+
+def test_merge_remove_dotted_entity_cascades_subpoint_constraints():
+    """Removing `rect.1.bottom` drops constraints on `rect.1.bottom.start`."""
+    dotted = {"btType": "BTMSketchCurveSegment-155", "entityId": "rect.1.bottom"}
+    constraint = {
+        "btType": "BTMSketchConstraint-2",
+        "entityId": "coin1",
+        "entities": ["rect.1.bottom.start", "other"],
+    }
+    _, mc, _, cascaded = _merge(
+        existing_entities=[dotted],
+        existing_constraints=[constraint],
+        add_entities=[],
+        add_constraints=[],
+        remove_ids=["rect.1.bottom"],
+    )
+    assert mc == []
+    assert [(c.constraint_id, c.referenced) for c in cascaded] == [("coin1", "rect.1.bottom")]

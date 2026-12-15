@@ -1229,6 +1229,17 @@ async def list_tools() -> list[Tool]:
                 "  constraints: [{type:'COINCIDENT', entities:['hub.center', 'origin']}, ...]\n"
                 "This gives you a sketch-local anchor the solver treats as "
                 "fixed.\n\n"
+                "### Referencing geometry outside the sketch\n"
+                "A ref written `ext:<deterministicId>` points at external "
+                "geometry (a datum point, a vertex, an FS-created point) and "
+                "works as the first or second entity of a constraint. "
+                "`ext:IB` is the Part Studio origin, so positions can follow "
+                "variables:\n"
+                "  {type:'DISTANCE', entities:['ext:IB', 'hole.center'], "
+                "direction:'HORIZONTAL', value:'#bolt_y'}\n"
+                "A DISTANCE to an external ref is signed by ref order: "
+                "`[ext, local]` puts the entity at +d along the sketch axis, "
+                "`[local, ext]` puts it at -d.\n\n"
                 "Bare numbers are mm; pass strings like \"10 mm\" / \"0.5 in\" "
                 "for explicit units."
             ),
@@ -1305,6 +1316,10 @@ async def list_tools() -> list[Tool]:
                 "re-POSTs. Use this for the second/third pass on a sketch "
                 "(adding a hole pattern after the outline lands; tightening a "
                 "constraint after a regen check) instead of delete+recreate.\n\n"
+                "Constraint refs may be `ext:<deterministicId>` for geometry "
+                "outside the sketch; `ext:IB` is the Part Studio origin, and a "
+                "DISTANCE to an external ref is signed by ref order "
+                "(`[ext, local]` = +d, `[local, ext]` = -d).\n\n"
                 "Add semantics are STRICT: every entity/constraint dict must "
                 "carry a non-empty `id` string and ids may not collide with "
                 "anything already on the wire. To retarget an id, removeIds "
@@ -1342,7 +1357,10 @@ async def list_tools() -> list[Tool]:
                             "Constraint dicts to append. Each must carry a "
                             "unique `id`. Reference entities by user-supplied "
                             "`id` (e.g. `\"entities\": [\"line1\", \"circle1\"]`) "
-                            "or sub-points (`\"line1.start\"`)."
+                            "or sub-points (`\"line1.start\"`). Use `ext:<deterministicId>` "
+                            "for geometry outside the sketch: `ext:IB` is the Part "
+                            "Studio origin, and a DISTANCE to an external ref is "
+                            "signed by ref order (`[ext, local]` = +d, `[local, ext]` = -d)."
                         ),
                         "items": {"type": "object"},
                     },
@@ -3143,7 +3161,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 TextContent(
                     type="text",
                     text=(
-                        f"Error setting variable: API returned {e.response.status_code}. "
+                        f"Error setting variable: API returned {e.response.status_code}: "
+                        f"{e.response.text[:1000]}\n"
                         f"Check the variable expression format (e.g., '0.75 in').{hint}"
                     ),
                 )

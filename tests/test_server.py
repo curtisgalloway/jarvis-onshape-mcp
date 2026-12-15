@@ -582,6 +582,29 @@ class TestVariableOperations:
 
     @pytest.mark.asyncio
     @patch("onshape_mcp.server.variable_manager")
+    async def test_set_variable_http_error_includes_response_body(self, mock_variable_manager):
+        """The 4xx handler surfaces Onshape's response body, not just the status."""
+        response = Mock(status_code=400, text="Variable 'ghost' is not defined")
+        mock_variable_manager.set_variable = AsyncMock(
+            side_effect=httpx.HTTPStatusError("400", request=Mock(), response=response)
+        )
+
+        result = await call_tool(
+            "set_variable",
+            {
+                "documentId": "doc123",
+                "workspaceId": "workspace123",
+                "elementId": "element123",
+                "name": "depth",
+                "expression": "#ghost",
+            },
+        )
+
+        assert "400" in result[0].text
+        assert "Variable 'ghost' is not defined" in result[0].text
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.variable_manager")
     async def test_set_variable_without_description(self, mock_variable_manager):
         """Test variable creation without description."""
         mock_variable_manager.set_variable = AsyncMock(return_value={"success": True})

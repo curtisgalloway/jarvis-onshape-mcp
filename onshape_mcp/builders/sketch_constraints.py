@@ -51,12 +51,38 @@ _CONSTRAINT_DEFAULTS = {
 }
 
 
+EXTERNAL_REF_PREFIX = "ext:"
+_EXTERNAL_PARAMETER_IDS = {"localFirst": "externalFirst", "localSecond": "externalSecond"}
+
+
 def _ref_param(parameter_id: str, entity_ref: str) -> Dict[str, Any]:
     """Build a local-entity reference parameter (BTMParameterString-149).
 
     `entity_ref` is either a bare entity id ("KTaZYOC2ES0V") or an id
     with a sub-point suffix ("KTaZYOC2ES0V.center", "utTOQfstgXyH.start").
+
+    A ref of the form "ext:<deterministicId>" (e.g. "ext:IB", the Part Studio
+    origin) points at geometry outside the sketch. It becomes a query-list
+    parameter named externalFirst / externalSecond instead of
+    localFirst / localSecond.
     """
+    if entity_ref.startswith(EXTERNAL_REF_PREFIX):
+        external_id = _EXTERNAL_PARAMETER_IDS.get(parameter_id)
+        if external_id is None:
+            raise ValueError(
+                f"external refs ('{entity_ref}') are only supported as the first or "
+                f"second entity of a constraint, not as {parameter_id}"
+            )
+        return {
+            "btType": "BTMParameterQueryList-148",
+            "queries": [
+                {
+                    "btType": "BTMIndividualQuery-138",
+                    "deterministicIds": [entity_ref[len(EXTERNAL_REF_PREFIX):]],
+                }
+            ],
+            "parameterId": external_id,
+        }
     return {
         "btType": "BTMParameterString-149",
         "value": entity_ref,
@@ -393,19 +419,29 @@ def validate_entity_refs(
     refs: List[str],
     known_entity_ids: set,
 ) -> None:
-    """Verify every ref resolves to a known entity (base id lookup).
+    """Verify every ref resolves to a known entity.
 
-    Raises ValueError listing any refs whose base id is not in the set.
-    Sub-point suffixes (".start", ".end", ".center", ".<N>") are
-    stripped before the lookup — we don't enforce sub-point validity
-    here because a ".center" on a line makes no sense and Onshape will
-    reject it at solve time with a clear error.
+    Raises ValueError listing any refs that match no known entity id.
+    A ref matches when it IS a known id, or when it is a known id followed
+    by "." and a sub-point suffix (".start", ".end", ".center", ".<N>").
+    Matching on the whole known id (not the text before the first dot) lets
+    ids that themselves contain dots, like coordinate-first "rect.1.bottom",
+    resolve with a sub-point suffix ("rect.1.bottom.start"). We don't
+    enforce sub-point validity here because a ".center" on a line makes no
+    sense and Onshape will reject it at solve time with a clear error.
+
+    "ext:<deterministicId>" refs point at geometry outside the sketch and
+    are skipped; Onshape validates them at solve time.
     """
     missing = []
     for ref in refs:
-        base = ref.split(".", 1)[0]
-        if base not in known_entity_ids:
-            missing.append(ref)
+        if ref.startswith(EXTERNAL_REF_PREFIX):
+            continue
+        if ref in known_entity_ids:
+            continue
+        if any(ref.startswith(f"{known}.") for known in known_entity_ids):
+            continue
+        missing.append(ref)
     if missing:
         raise ValueError(
             f"Constraint references unknown entity IDs: {missing}. "

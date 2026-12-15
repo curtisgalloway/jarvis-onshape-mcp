@@ -126,6 +126,19 @@ def _strip_subpoint(ref: str) -> str:
     return ref.split(".", 1)[0] if "." in ref else ref
 
 
+def _resolve_removed_base(ref: str, entity_ids: Set[str]) -> Optional[str]:
+    """Return the entity id in `entity_ids` that `ref` points at, or None.
+
+    A ref is either an id or an id plus a ".<sub-point>" suffix. Ids can
+    themselves contain dots (coordinate-first "rect.1.bottom"), so the
+    longest matching id wins rather than the text before the first dot.
+    """
+    if ref in entity_ids:
+        return ref
+    matches = [eid for eid in entity_ids if ref.startswith(f"{eid}.")]
+    return max(matches, key=len) if matches else None
+
+
 def _merge(
     existing_entities: List[Dict[str, Any]],
     existing_constraints: List[Dict[str, Any]],
@@ -211,8 +224,8 @@ def _merge(
         if not cid or cid in removed_constraint_ids_direct:
             continue
         for ref in wire_constraint_refs(c):
-            base = _strip_subpoint(ref)
-            if base in removed_entity_ids:
+            base = _resolve_removed_base(ref, removed_entity_ids)
+            if base is not None:
                 cascaded.append(CascadedRemoval(constraint_id=cid, referenced=base))
                 cascaded_constraint_ids.add(cid)
                 break
