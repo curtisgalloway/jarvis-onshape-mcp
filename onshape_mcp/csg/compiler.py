@@ -234,7 +234,7 @@ class Ctx:
     def parse_node(self, raw: Any, prefix: str) -> Node:
         if not isinstance(raw, dict):
             raise BuildError(prefix.rstrip("/") or "parts", "a node must be an object")
-        keys = [k for k in raw if k != "id"]
+        keys = [k for k in raw if k not in ("id", "_path")]
         if len(keys) != 1:
             raise BuildError(
                 prefix.rstrip("/") or "parts",
@@ -245,6 +245,10 @@ class Ctx:
         if node_id is not None and not isinstance(node_id, str):
             raise BuildError(f"{prefix}{ntype}", "id must be a string")
         path = f"{prefix}{ntype}" + (f"#{node_id}" if node_id else "")
+        if isinstance(raw.get("_path"), str):
+            # Set by generators (the enclosure) so a generated node reports
+            # the user's field, e.g. `parts.case/enclosure/cutouts[0]`.
+            path = raw["_path"]
         if ntype not in NODE_TYPES:
             raise BuildError(path, f"unknown node type {ntype!r}; known: {', '.join(sorted(NODE_TYPES))}")
         return Node(ntype, raw[ntype], path, node_id)
@@ -800,6 +804,295 @@ def _hole(c: Ctx, n: Node) -> str:
     return q
 
 
+# ---- enclosure -------------------------------------------------------------
+
+_FACES = ("+X", "-X", "+Y", "-Y", "top", "bottom")
+# Rotation about Z that, after a 90 degree turn about X, points the local Z
+# axis out of the face with local X to the right as seen from outside.
+_FACE_YAW = {"+X": 90, "+Y": 180, "-X": 270, "-Y": 0}
+_FACE_NORMAL = {"+X": (1, 0), "-X": (-1, 0), "+Y": (0, 1), "-Y": (0, -1)}
+_FACE_RIGHT = {"+X": (0, 1), "-X": (0, -1), "+Y": (-1, 0), "-Y": (1, 0)}
+_ENCLOSURE_FIELDS = frozenset(
+    ["inner", "outer", "wall", "floor", "lid", "r", "split", "layout", "standoffs", "cutouts", "extra"]
+)
+_PRINT_GAP_MM = 5.0
+_PLUNGE_MM = 0.5  # a cutout tool starts this far inside the cavity
+
+
+@register("enclosure", fields=sorted(_ENCLOSURE_FIELDS))
+def _enclosure_nested(c: Ctx, n: Node) -> str:
+    raise BuildError(
+        n.path, "enclosure is only valid at the top level of parts (it makes its own parts)"
+    )
+
+
+def _check_keys(n: Node, allowed: Sequence[str]) -> None:
+    extra = sorted(set(n.fields()) - set(allowed))
+    if extra:
+        raise BuildError(n.path, f"unknown field(s) {extra}; allowed: {sorted(allowed)}")
+
+
+def _item_nodes(n: Node, key: str) -> List[Node]:
+    raw = n.fields().get(key, [])
+    if not isinstance(raw, list):
+        raise BuildError(n.path, f"{key} must be a list")
+    out = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise BuildError(f"{n.path}/{key}[{i}]", "must be an object")
+        out.append(Node(key, item, f"{n.path}/{key}[{i}]"))
+    return out
+
+
+def _profile(sx: float, sy: float, rad: float) -> Dict[str, Any]:
+    """A centered rectangle, rounded when `rad` > 0."""
+    if rad > 1e-9:
+        return {"rounded_rect": {"size": [sx, sy], "r": rad, "center": True}}
+    return {"rect": {"size": [sx, sy], "center": True}}
+
+
+def _slab(sx: float, sy: float, rad: float, z0: float, z1: float) -> Dict[str, Any]:
+    ext = {"extrude": {"h": z1 - z0, "child": _profile(sx, sy, rad)}}
+    return ext if z0 == 0 else {"translate": {"v": [0, 0, z0], "child": ext}}
+
+
+def _placed(path: str, v: Sequence[float], child: Dict[str, Any]) -> Dict[str, Any]:
+    return {"translate": {"v": list(v), "child": child}, "_path": path}
+
+
+def _cutout_spec(c: Ctx, cn: Node, dims: Dict[str, float]) -> Dict[str, Any]:
+    """Validate one cutout and return the numbers needed to build its tool."""
+    f = cn.fields()
+    _check_keys(cn, ["face", "shape", "size", "d", "r", "pos", "z"])
+    face = f.get("face")
+    if face not in _FACES:
+        raise BuildError(cn.path, f"face must be one of {', '.join(_FACES)}, got {face!r}")
+    shape = f.get("shape", "rect")
+    if shape not in ("rect", "rounded_rect", "circle"):
+        raise BuildError(cn.path, "shape must be rect, rounded_rect or circle")
+    if shape == "circle":
+        if "size" in f:
+            raise BuildError(cn.path, "a circle cutout takes d, not size")
+        d = c.num(cn, "d", positive=True)
+        w = h = d
+    else:
+        w, h = c.vec(cn, "size", 2, positive=True)
+    r = 0.0
+    if shape == "rounded_rect":
+        r = c.num(cn, "r", positive=True)
+        if r >= min(w, h) / 2:
+            raise BuildError(cn.path, f"r={r:g} must be less than half of the smaller side ({min(w, h) / 2:g})")
+    spec: Dict[str, Any] = {"face": face, "shape": shape, "w": w, "h": h, "r": r}
+    if face in _FACE_YAW:
+        pos = c.num(cn, "pos", 0)
+        zc = c.num(cn, "z")
+        span = dims["iy"] if face in ("+X", "-X") else dims["ix"]
+        if abs(pos) + w / 2 > span / 2 + 1e-9:
+            raise BuildError(cn.path, f"cutout is wider than the {face} wall (cavity span {span:g})")
+        if zc - h / 2 < -1e-9 or zc + h / 2 > dims["H"] + 1e-9:
+            raise BuildError(cn.path, f"cutout z range {zc - h / 2:g}..{zc + h / 2:g} is outside the enclosure (0..{dims['H']:g})")
+        spec.update(pos=pos, zc=zc)
+    else:
+        if "z" in f:
+            raise BuildError(cn.path, f"z does not apply to a {face} cutout")
+        raw = f.get("pos", [0, 0])
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw == 0:
+            raw = [0, 0]
+        if not isinstance(raw, list) or len(raw) != 2:
+            raise BuildError(cn.path, f"pos for a {face} cutout must be an [x, y] pair")
+        px, py = [c.ev(cn, f"pos[{i}]", v) for i, v in enumerate(raw)]
+        if abs(px) + w / 2 > dims["ix"] / 2 + 1e-9 or abs(py) + h / 2 > dims["iy"] / 2 + 1e-9:
+            raise BuildError(cn.path, f"cutout does not fit inside the cavity outline of the {face} face")
+        if face == "top" and not dims["lid"]:
+            raise BuildError(cn.path, "a top cutout needs a split (there is no lid)")
+        spec.update(px=px, py=py)
+    return spec
+
+
+def _cutout_tool(path: str, dims: Dict[str, float], spec: Dict[str, Any]) -> Dict[str, Any]:
+    """The solid to subtract for one cutout, in the assembled frame."""
+    w, h, r = spec["w"], spec["h"], spec["r"]
+    if spec["shape"] == "circle":
+        shape: Dict[str, Any] = {"circle": {"d": w}}
+    elif spec["shape"] == "rounded_rect":
+        shape = {"rounded_rect": {"size": [w, h], "r": r, "center": True}}
+    else:
+        shape = {"rect": {"size": [w, h], "center": True}}
+    face = spec["face"]
+    if face in _FACE_YAW:
+        nx, ny = _FACE_NORMAL[face]
+        rx, ry = _FACE_RIGHT[face]
+        half = (dims["ix"] if nx else dims["iy"]) / 2
+        depth = dims["wall"] + _PLUNGE_MM + 1.0
+        start = half - _PLUNGE_MM
+        pos = spec["pos"]
+        tool = {
+            "rotate": {"a": [90, 0, _FACE_YAW[face]], "child": {"extrude": {"h": depth, "child": shape}}}
+        }
+        return _placed(path, [nx * start + rx * pos, ny * start + ry * pos, spec["zc"]], tool)
+    shape[next(iter(shape))]["at"] = [spec["px"], spec["py"]]
+    if face == "top":
+        z0, h3 = dims["H"] - dims["lt"] - _PLUNGE_MM, dims["lt"] + _PLUNGE_MM + 1.0
+    else:
+        z0, h3 = -1.0, dims["floor"] + _PLUNGE_MM + 1.0
+    return _placed(path, [0, 0, z0], {"extrude": {"h": h3, "child": shape}})
+
+
+def _expand_enclosure(c: Ctx, key: str, raw: Any) -> List[Tuple[str, str, Any]]:
+    """Expand an `enclosure` into plain CSG trees: (part name, node path, tree)."""
+    path = f"parts.{key}/enclosure"
+    n = Node("enclosure", raw["enclosure"], path)
+    f = n.fields()
+    _check_keys(n, sorted(_ENCLOSURE_FIELDS))
+    wall = c.num(n, "wall", positive=True)
+    floor = c.num(n, "floor", positive=True)
+    r = c.num(n, "r", 0, nonneg=True)
+    if ("inner" in f) == ("outer" in f):
+        raise BuildError(path, "give exactly one of inner or outer")
+
+    split = None
+    if "split" in f:
+        split = Node("split", f["split"], f"{path}/split")
+        _check_keys(split, ["lid_h", "lip_h", "clearance"])
+    lt = c.num(n, "lid", floor, positive=True) if split else 0.0
+
+    if "inner" in f:
+        ix, iy, iz = c.vec(n, "inner", 3, positive=True)
+    else:
+        ox_, oy_, oz_ = c.vec(n, "outer", 3, positive=True)
+        ix, iy, iz = ox_ - 2 * wall, oy_ - 2 * wall, oz_ - floor - lt
+        if min(ix, iy, iz) <= 0:
+            raise BuildError(path, "outer is too small for the wall, floor and lid thickness")
+    ox, oy = ix + 2 * wall, iy + 2 * wall
+    height = floor + iz + lt
+    if r >= min(ox, oy) / 2:
+        raise BuildError(path, f"r={r:g} must be less than half of the smaller outer side ({min(ox, oy) / 2:g})")
+
+    def rad(k: float) -> float:
+        return max(r - wall + k, 0.0)
+
+    lid_h = lip_h = clearance = z_s = lip_t = 0.0
+    if split:
+        lid_h = c.num(split, "lid_h", positive=True)
+        if lid_h >= height:
+            raise BuildError(split.path, f"lid_h={lid_h:g} must be less than the enclosure height {height:g}")
+        if lid_h <= lt:
+            raise BuildError(split.path, f"lid_h={lid_h:g} must be greater than the lid thickness {lt:g}")
+        lip_h = c.num(split, "lip_h", 0, nonneg=True)
+        clearance = c.num(split, "clearance", 0.2, nonneg=True)
+        if lip_h > 0:
+            if clearance >= wall:
+                raise BuildError(split.path, f"clearance={clearance:g} must be less than the wall thickness {wall:g}")
+            if lip_h >= lid_h - lt:
+                raise BuildError(split.path, f"lip_h={lip_h:g} must be less than the lid wall height {lid_h - lt:g}")
+            lip_t = (wall - clearance) / 2
+        z_s = height - lid_h
+    elif "lid" in f:
+        raise BuildError(path, "lid thickness needs a split")
+
+    layout = f.get("layout", "print")
+    if layout not in ("print", "assembled"):
+        raise BuildError(path, "layout must be 'print' or 'assembled'")
+
+    dims = {"ix": ix, "iy": iy, "H": height, "wall": wall, "floor": floor, "lt": lt, "lid": 1.0 if split else 0.0}
+
+    standoffs = []
+    for sn in _item_nodes(n, "standoffs"):
+        _check_keys(sn, ["at", "h", "od", "hole_d"])
+        ax, ay = c.vec(sn, "at", 2)
+        sh = c.num(sn, "h", positive=True)
+        od = c.num(sn, "od", positive=True)
+        hole = c.num(sn, "hole_d", 0, nonneg=True)
+        if abs(ax) + od / 2 > ix / 2 + 1e-9 or abs(ay) + od / 2 > iy / 2 + 1e-9:
+            raise BuildError(sn.path, f"standoff at [{ax:g}, {ay:g}] with od {od:g} lies outside the cavity ({ix:g} x {iy:g})")
+        if sh > iz:
+            raise BuildError(sn.path, f"standoff h={sh:g} is taller than the cavity ({iz:g})")
+        if hole >= od:
+            raise BuildError(sn.path, "hole_d must be less than od")
+        standoffs.append((sn.path, ax, ay, sh, od, hole))
+
+    cutouts = [(cn.path, _cutout_spec(c, cn, dims)) for cn in _item_nodes(n, "cutouts")]
+
+    extra = Node("extra", f.get("extra", {}), f"{path}/extra")
+    _check_keys(extra, ["base", "lid", "base_subtract", "lid_subtract"])
+    for k in ("lid", "lid_subtract"):
+        if k in extra.fields() and not split:
+            raise BuildError(extra.path, f"extra.{k} needs a split")
+
+    def extras(k: str) -> List[Dict[str, Any]]:
+        items = extra.fields().get(k, [])
+        if not isinstance(items, list):
+            raise BuildError(extra.path, f"{k} must be a list of nodes")
+        out = []
+        for i, it in enumerate(items):
+            if isinstance(it, dict):
+                keys = [t for t in it if t not in ("id", "_path")]
+                tpath = f"{path}/extra.{k}[{i}]" + (f"/{keys[0]}" if len(keys) == 1 else "")
+                it = dict(it, _path=tpath)
+            out.append(it)
+        return out
+
+    top = z_s + lip_h if split else height
+    # ---- base ----
+    parts_union: List[Any] = [_slab(ox, oy, r, 0, z_s if split else height)]
+    if split and lip_h > 0:
+        parts_union.append(_slab(ix + 2 * lip_t, iy + 2 * lip_t, rad(lip_t), z_s, z_s + lip_h))
+    body: Any = (
+        {"union": parts_union} if len(parts_union) > 1 else parts_union[0]
+    )
+    body = {"difference": [body, _slab(ix, iy, rad(0), floor, top + 1.0)]}
+    adds: List[Any] = []
+    for spath, ax, ay, sh, od, hole in standoffs:
+        adds.append(_placed(spath, [ax, ay, floor - 1.0], {"cylinder": {"h": sh + 1.0, "d": od}}))
+    adds += extras("base")
+    if adds:
+        body = {"union": [body] + adds}
+    subs: List[Any] = []
+    for spath, ax, ay, sh, od, hole in standoffs:
+        if hole > 0:
+            subs.append(_placed(f"{spath}/hole", [ax, ay, floor + sh], {"hole": {"d": hole, "depth": sh}}))
+    for cpath, spec in cutouts:
+        if spec["face"] == "top":
+            continue
+        if spec["face"] in _FACE_YAW and split and spec["zc"] - spec["h"] / 2 >= top:
+            continue
+        subs.append(_cutout_tool(cpath, dims, spec))
+    subs += extras("base_subtract")
+    if subs:
+        body = {"difference": [body] + subs}
+    out: List[Tuple[str, str, Any]] = [(f"{key}_base", path, body)]
+    if not split:
+        return out
+
+    # ---- lid (assembled frame: from z_s up to the top) ----
+    lid: Any = {"difference": [_slab(ox, oy, r, z_s, height), _slab(ix, iy, rad(0), z_s - 1.0, height - lt)]}
+    subs = []
+    if lip_h > 0:
+        off = lip_t + clearance
+        subs.append(_slab(ix + 2 * off, iy + 2 * off, rad(off), z_s - 1.0, z_s + lip_h))
+    for cpath, spec in cutouts:
+        if spec["face"] == "bottom":
+            continue
+        if spec["face"] in _FACE_YAW and spec["zc"] + spec["h"] / 2 <= z_s:
+            continue
+        subs.append(_cutout_tool(cpath, dims, spec))
+    subs += extras("lid_subtract")
+    lid["difference"] += subs
+    lid_extra = extras("lid")
+    if lid_extra:
+        lid = {"union": [lid] + lid_extra}
+    if layout == "print":
+        lid = {
+            "translate": {
+                "v": [ox + _PRINT_GAP_MM, 0, height],
+                "child": {"rotate": {"a": [180, 0, 0], "child": lid}},
+            },
+            "_path": f"{path}/layout",
+        }
+    out.append((f"{key}_lid", path, lid))
+    return out
+
+
 # ---- top level -------------------------------------------------------------
 
 _PRELUDE_HELPERS = r'''
@@ -913,15 +1206,26 @@ def compile_parts(
     env = evaluate_params(params or {})
     c = Ctx(env)
     results: List[Tuple[str, str]] = []
+    part_paths: Dict[str, str] = {}
+    names = set(parts)
     for key, tree in parts.items():
         if not isinstance(key, str) or not key.strip():
             raise BuildError("parts", "part names must be non-empty strings")
+        if isinstance(tree, dict) and [k for k in tree if k != "id"] == ["enclosure"]:
+            for pname, ppath, ptree in _expand_enclosure(c, key, tree):
+                if pname in names:
+                    raise BuildError(ppath, f"part name {pname!r} is already used by another parts entry")
+                names.add(pname)
+                res = c.compile(ptree, f"{ppath}/{pname.rsplit('_', 1)[1]}/", "3d")
+                results.append((pname, res))  # type: ignore[arg-type]
+                part_paths[pname] = ppath
+            continue
         res = c.compile(tree, f"parts.{key}/", "3d")
         results.append((key, res))  # type: ignore[arg-type]
 
     root = Node("parts", None, "parts")
     for key, q in results:
-        part_node = Node("part", None, f"parts.{key}")
+        part_node = Node("part", None, part_paths.get(key, f"parts.{key}"))
         c.emit(
             part_node,
             [
