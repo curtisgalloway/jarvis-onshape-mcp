@@ -37,7 +37,7 @@ from .api.feature_apply import (
     FeatureApplyResult,
 )
 from .api.entities import EntityManager
-from .api.describe import DescribeManager
+from .api.describe import DescribeManager, _parse_bbox_response
 from .api.measurements import MeasurementManager
 from .api.custom_features import CustomFeatureManager, DEFAULT_FS_VERSION
 from .api.build_part import BuildPartManager, reply_json as _build_part_json
@@ -58,6 +58,7 @@ from .builders.chamfer import ChamferBuilder, ChamferType
 from .builders.shell import ShellBuilder
 from .builders.offset_plane import OffsetPlaneBuilder
 from .builders.revolve import RevolveBuilder, RevolveType
+from .api.axis_reference import ensure_axis_sketch
 from .builders.pattern import LinearPatternBuilder, CircularPatternBuilder
 from .builders.boolean import BooleanBuilder, BooleanType
 from .analysis.interference import check_assembly_interference, format_interference_result
@@ -1213,9 +1214,16 @@ async def list_tools() -> list[Tool]:
                 "  `line.start`, `line.end`, `circle.center`, `arc.center`\n"
                 "Supported types:\n"
                 "  Entity-ref only: HORIZONTAL, VERTICAL (LINES ONLY — not points), "
-                "COINCIDENT, TANGENT, CONCENTRIC, PARALLEL, PERPENDICULAR, EQUAL, MIDPOINT\n"
+                "COINCIDENT, TANGENT, CONCENTRIC, PARALLEL, PERPENDICULAR, EQUAL, "
+                "MIDPOINT (entities: [point, curve]; the point is a `point` entity or a "
+                "`line.start`-style sub-ref, the curve is a line/arc/circle id)\n"
                 "  Dimensioned: DIAMETER, RADIUS, DISTANCE (add `direction: HORIZONTAL|VERTICAL|MINIMUM`), "
-                "ANGLE (value in degrees by default — string \"90 deg\" / \"1.57 rad\" for explicit units)\n"
+                "ANGLE (value in degrees by default — string \"90 deg\" / \"1.57 rad\" for explicit units; "
+                "between two LINES, measured from the first line's direction to the second's, "
+                "counterclockwise by default. Optional `clockwise: true` reverses the sense and "
+                "`aligned: false` points the second line the opposite way (a 30 deg value lands it at 210 deg). The solver moves the "
+                "geometry to hit the value, so the seed angle does not pick the solution; these two "
+                "flags do)\n"
                 "  Binary pair: OFFSET (offset entity + master — pair it with a DISTANCE "
                 "constraint on the same two for the offset length)\n"
                 "Aliases: HORIZONTAL_DISTANCE → DISTANCE(direction=HORIZONTAL), "
@@ -1300,6 +1308,14 @@ async def list_tools() -> list[Tool]:
                                 "direction": {
                                     "type": "string",
                                     "enum": ["MINIMUM", "HORIZONTAL", "VERTICAL"],
+                                },
+                                "clockwise": {
+                                    "type": "boolean",
+                                    "description": "ANGLE only: measure clockwise instead of counterclockwise.",
+                                },
+                                "aligned": {
+                                    "type": "boolean",
+                                    "description": "ANGLE only (default true): measure to the second line's direction; false points the second line the opposite way.",
                                 },
                             },
                             "required": ["type"],
@@ -1617,8 +1633,20 @@ async def list_tools() -> list[Tool]:
                     "axis": {
                         "type": "string",
                         "enum": ["X", "Y", "Z"],
-                        "description": "Axis of revolution",
+                        "description": (
+                            "World axis of revolution. Ignored when axisEdgeId is "
+                            "given. A helper sketch line named 'Axis <X|Y|Z> "
+                            "(reference)' is added to the Part Studio (and reused) "
+                            "because a Part Studio has no world-axis entities."
+                        ),
                         "default": "Y",
+                    },
+                    "axisEdgeId": {
+                        "type": "string",
+                        "description": (
+                            "Deterministic id of a linear edge or sketch line to "
+                            "revolve about (from list_entities). Overrides axis."
+                        ),
                     },
                     "angle": {"type": "number", "description": "Revolve angle in degrees", "default": 360},
                     "operationType": {
@@ -1693,8 +1721,19 @@ async def list_tools() -> list[Tool]:
                     "axis": {
                         "type": "string",
                         "enum": ["X", "Y", "Z"],
-                        "description": "Pattern axis",
+                        "description": (
+                            "World axis to rotate about. Ignored when axisEdgeId is "
+                            "given. A helper sketch line named 'Axis <X|Y|Z> "
+                            "(reference)' is added to the Part Studio (and reused)."
+                        ),
                         "default": "Z",
+                    },
+                    "axisEdgeId": {
+                        "type": "string",
+                        "description": (
+                            "Deterministic id of a linear edge or sketch line to "
+                            "rotate about (from list_entities). Overrides axis."
+                        ),
                     },
                 },
                 "required": ["documentId", "workspaceId", "elementId", "featureIds", "count"],
@@ -1746,7 +1785,10 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="get_bounding_box",
-            description="Get the tight bounding box of all parts in a Part Studio",
+            description=(
+                "Get the tight bounding box of all parts in a Part Studio, in "
+                "millimeters: {min_mm, max_mm, size_mm} as [x, y, z] lists."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1762,6 +1804,8 @@ async def list_tools() -> list[Tool]:
             name="export_part_studio",
             description=(
                 "Export a Part Studio to STL, STEP, PARASOLID, GLTF, or OBJ. "
+                "STL is binary in millimeters; the saved file carries the "
+                "format's extension. "
                 "Blocks until Onshape finishes the translation, downloads the "
                 "bytes, and writes them to /tmp/onshape-mcp-exports/. Returns "
                 "the on-disk path, size, and final state so the user can open "
@@ -1797,7 +1841,8 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="export_assembly",
             description=(
-                "Export an Assembly to STL, STEP, or GLTF. Blocks until "
+                "Export an Assembly to STL, STEP, or GLTF (STL is binary in "
+                "millimeters). Blocks until "
                 "Onshape finishes the translation, downloads the bytes, and "
                 "writes them to /tmp/onshape-mcp-exports/. Returns on-disk "
                 "path, size, and final state."
@@ -2295,7 +2340,11 @@ async def list_tools() -> list[Tool]:
                 "```\n"
                 "`parameters` is a list of `{id, type, value}` dicts to bind "
                 "precondition variables. type ∈ {quantity, string, boolean, real}. "
-                "For quantity, value is a unit-tagged string like \"25 mm\" or \"0.5 in\"."
+                "For quantity, value is a unit-tagged string like \"25 mm\" or \"0.5 in\".\n\n"
+                "On failure: a feature that ends in ERROR is rolled back (the feature and "
+                "the Feature Studio made for this call are deleted) and the result has "
+                "ok:false, the error, rolled_back:true and feature_studio_deleted. Pass keepFailed:true to keep "
+                "the failed feature for debugging."
             ),
             inputSchema={
                 "type": "object",
@@ -2334,6 +2383,16 @@ async def list_tools() -> list[Tool]:
                     "fsElementName": {
                         "type": "string",
                         "description": "Optional name for the Feature Studio element that carries the source. Defaults to ClaudeFS_<featureType>.",
+                    },
+                    "keepFailed": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Debugging switch. By default a feature that ends in ERROR is "
+                            "rolled back: the feature and the Feature Studio created for "
+                            "this call are deleted, so no orphan bodies remain. Set true to "
+                            "keep both and inspect them."
+                        ),
                     },
                 },
                 "required": [
@@ -4632,7 +4691,14 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 axis=arguments.get("axis", "Y"),
                 angle=arguments.get("angle", 360.0),
                 operation_type=op_type,
+                axis_edge_id=arguments.get("axisEdgeId"),
             )
+            if not revolve.axis_edge_id:
+                revolve.axis_feature_id = await ensure_axis_sketch(
+                    client, partstudio_manager,
+                    arguments["documentId"], arguments["workspaceId"],
+                    arguments["elementId"], revolve.axis,
+                )
             result = await apply_feature_and_check(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
@@ -4684,9 +4750,16 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             pattern = CircularPatternBuilder(
                 name=arguments.get("name", "Circular pattern"),
                 count=arguments["count"],
+                axis_edge_id=arguments.get("axisEdgeId"),
             )
             pattern.set_angle(arguments.get("angle", 360.0))
             pattern.set_axis(arguments.get("axis", "Z"))
+            if not pattern.axis_edge_id:
+                pattern.axis_feature_id = await ensure_axis_sketch(
+                    client, partstudio_manager,
+                    arguments["documentId"], arguments["workspaceId"],
+                    arguments["elementId"], pattern.axis,
+                )
             for fid in arguments["featureIds"]:
                 pattern.add_feature(fid)
             result = await apply_feature_and_check(
@@ -4765,7 +4838,19 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 workspace_id=arguments["workspaceId"],
                 element_id=arguments["elementId"],
             )
-            return [TextContent(type="text", text=f"Bounding box:\n{json.dumps(result, indent=2)}")]
+            corners = _parse_bbox_response(result)
+            if corners is None:
+                return [TextContent(type="text", text=(
+                    "Bounding box unavailable: the Part Studio has no solid "
+                    "bodies (or Onshape returned an unexpected shape)."
+                ))]
+            lo, hi = corners["minCorner"], corners["maxCorner"]
+            min_mm = [round(lo[a] * 1000.0, 4) for a in "xyz"]
+            max_mm = [round(hi[a] * 1000.0, 4) for a in "xyz"]
+            size_mm = [round(h - lo_v, 4) for lo_v, h in zip(min_mm, max_mm)]
+            return [TextContent(type="text", text=json.dumps(
+                {"min_mm": min_mm, "max_mm": max_mm, "size_mm": size_mm}
+            ))]
         except httpx.HTTPStatusError as e:
             return [TextContent(type="text", text=f"Error getting bounding box: API returned {e.response.status_code}.")]
         except Exception as e:
@@ -5232,8 +5317,9 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             agent_bbox_mm = None
             if not isinstance(bbox_raw, Exception) and bbox_raw:
                 try:
-                    minp = bbox_raw.get("minCorner") or {}
-                    maxp = bbox_raw.get("maxCorner") or {}
+                    parsed_bbox = _parse_bbox_response(bbox_raw) or {}
+                    minp = parsed_bbox.get("minCorner") or {}
+                    maxp = parsed_bbox.get("maxCorner") or {}
                     # Values are in meters; convert to mm for the label.
                     dx = (float(maxp.get("x", 0)) - float(minp.get("x", 0))) * 1000.0
                     dy = (float(maxp.get("y", 0)) - float(minp.get("y", 0))) * 1000.0
@@ -5429,6 +5515,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 feature_name=arguments["featureName"],
                 parameters=arguments.get("parameters"),
                 fs_element_name=arguments.get("fsElementName"),
+                keep_failed=bool(arguments.get("keepFailed", False)),
             )
             apply = out["apply_result"]
             payload = {
@@ -5440,8 +5527,19 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 "error_message": apply.error_message,
                 "fs_element_id": out["fs_element_id"],
                 "source_microversion_id": out.get("source_microversion_id"),
+                "rolled_back": out.get("rolled_back", False),
+                "feature_studio_deleted": out.get("feature_studio_deleted", False),
                 "tool": "write_featurescript_feature",
             }
+            if out.get("rollback_errors"):
+                payload["rollback_errors"] = out["rollback_errors"]
+            if out.get("rolled_back"):
+                payload["note"] = (
+                    "The feature ended in ERROR, so it was deleted (rolled back) "
+                    "along with the Feature Studio created for this call; any "
+                    "step that failed is listed in rollback_errors. Pass "
+                    "keepFailed=true to keep them for debugging."
+                )
             return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
         except httpx.HTTPStatusError as e:
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]

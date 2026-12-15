@@ -108,6 +108,15 @@ def _quantity_param(parameter_id: str, expression: str) -> Dict[str, Any]:
     }
 
 
+def _bool_param(parameter_id: str, value: bool) -> Dict[str, Any]:
+    return {
+        "btType": "BTMParameterBoolean-144",
+        "value": bool(value),
+        "parameterId": parameter_id,
+        "parameterName": "",
+    }
+
+
 def _enum_param(parameter_id: str, enum_name: str, value: str) -> Dict[str, Any]:
     return {
         "btType": "BTMParameterEnum-145",
@@ -215,7 +224,30 @@ def _vertical_distance(refs: List[str], value: str) -> Dict[str, Any]:
     return _distance(refs, value, direction="VERTICAL")
 
 
-def _angle(refs: List[str], value: str) -> Dict[str, Any]:
+def _angle(
+    refs: List[str],
+    value: str,
+    *,
+    clockwise: bool = False,
+    aligned: bool = True,
+) -> Dict[str, Any]:
+    """Angle between two lines.
+
+    Onshape needs the three orientation booleans (`clockwise`, `aligned`,
+    `flipped`) on every ANGLE constraint; without them the solver reports
+    SKETCH_UNSOLVABLE_CONSTRAINT whatever the value. Measured live on two
+    lines sharing an endpoint, with the first line horizontal:
+
+    - `aligned=True`: the angle runs from the first line's direction to the
+      second line's direction. `aligned=False` makes the second line point
+      the other way (30 deg puts it at 210 deg from the first line).
+    - `clockwise` flips the sense of the rotation (the default is
+      counterclockwise, the usual math convention).
+    - `flipped` changed nothing for line pairs; it is always sent as False.
+
+    The solver moves geometry to satisfy the value, so these flags pick which
+    of the four mirror-image solutions you get; the seed angle does not.
+    """
     if len(refs) != 2:
         raise ValueError(f"ANGLE takes 2 entity refs; got {len(refs)}")
     # Angle expressions should carry a unit ("90 deg", "1.57 rad"); bare
@@ -227,6 +259,32 @@ def _angle(refs: List[str], value: str) -> Dict[str, Any]:
             _ref_param("localFirst", refs[0]),
             _ref_param("localSecond", refs[1]),
             _quantity_param("angle", expr),
+            _bool_param("clockwise", clockwise),
+            _bool_param("aligned", aligned),
+            _bool_param("flipped", False),
+        ],
+    )
+
+
+# -----------------------------------------------------------------------
+# MIDPOINT
+# -----------------------------------------------------------------------
+
+def _midpoint(refs: List[str]) -> Dict[str, Any]:
+    """Pin a point to the midpoint of a curve.
+
+    Unlike the other pair constraints, MIDPOINT's parameters are named
+    localEntity1 (the point) and localEntity2 (the curve). Written with the
+    usual localFirst / localSecond names, Onshape accepts the constraint and
+    then fails the solve. `refs` is [point, curve].
+    """
+    if len(refs) != 2:
+        raise ValueError(f"MIDPOINT takes exactly 2 entity refs; got {len(refs)}")
+    return _wrap(
+        "MIDPOINT",
+        [
+            _ref_param("localEntity1", refs[0]),
+            _ref_param("localEntity2", refs[1]),
         ],
     )
 
@@ -310,9 +368,10 @@ _ENTITY_REF_ONLY = {
     # EQUAL accepts two lines (equal length) OR two circles/arcs
     # (equal radius) — no type marker, same wire shape.
     "EQUAL": "pair",
-    # MIDPOINT: localFirst is a point sub-ref (.start/.end/etc), localSecond
-    # is a curve entity. Pins the point to the curve's midpoint.
-    "MIDPOINT": "pair",
+    # MIDPOINT: first ref is a point (a point entity or a .start/.end/etc
+    # sub-ref), second is a curve entity. Pins the point to the curve's
+    # midpoint. Uses its own parameter ids; see _midpoint.
+    "MIDPOINT": "midpoint",
     # POINT_ON is intentionally NOT a distinct type — it's just COINCIDENT
     # with a point sub-ref as the first arg. Callers should use COINCIDENT.
     # We reject the alias explicitly in serialize() to keep the surface small.
@@ -340,6 +399,8 @@ def serialize(
     value: Optional[Any] = None,
     direction: Optional[str] = None,
     constraint_id: Optional[str] = None,
+    clockwise: Optional[bool] = None,
+    aligned: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Turn a user-level constraint spec into BTMSketchConstraint-2 JSON.
 
@@ -358,6 +419,7 @@ def serialize(
             Stamped onto the wire dict's `entityId` field so edit_sketch can
             find + remove this constraint by that id later. Leave None for
             one-shot create_sketch constraints that won't be edited.
+        clockwise, aligned: ANGLE only. See `_angle` for what they select.
     """
     ctype = constraint_type.upper().replace("-", "_").replace(" ", "_")
     if entity is not None:
@@ -392,6 +454,8 @@ def serialize(
         shape = _ENTITY_REF_ONLY[ctype]
         if shape == "single":
             out = _single_ref(ctype, refs)
+        elif shape == "midpoint":
+            out = _midpoint(refs)
         else:
             out = _pair_ref(ctype, refs)
     elif ctype in _DIMENSIONED:
@@ -400,6 +464,13 @@ def serialize(
         fn = _DIMENSIONED[ctype]
         if ctype == "DISTANCE" and direction:
             out = _distance(refs, value, direction=direction)
+        elif ctype == "ANGLE":
+            out = _angle(
+                refs,
+                value,
+                clockwise=bool(clockwise),
+                aligned=True if aligned is None else bool(aligned),
+            )
         else:
             out = fn(refs, value)
     elif ctype in _BINARY_PAIR:

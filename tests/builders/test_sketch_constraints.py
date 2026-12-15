@@ -56,7 +56,7 @@ def test_single_ref_rejects_pair_input():
 
 @pytest.mark.parametrize("ctype", [
     "COINCIDENT", "TANGENT", "CONCENTRIC", "PARALLEL", "PERPENDICULAR",
-    "EQUAL", "MIDPOINT",
+    "EQUAL",
 ])
 def test_pair_ref_constraints(ctype):
     r = serialize(ctype, entities=["a", "b"])
@@ -64,6 +64,18 @@ def test_pair_ref_constraints(ctype):
     assert _refs(r) == ["a", "b"]
     assert _param(r, "localFirst")["value"] == "a"
     assert _param(r, "localSecond")["value"] == "b"
+
+
+def test_midpoint_uses_localentity_ids():
+    # Onshape accepts localFirst/localSecond on MIDPOINT and then fails the
+    # solve; the ids it actually reads are localEntity1 (point) / localEntity2.
+    r = serialize("MIDPOINT", entities=["pt", "diag"])
+    assert r["constraintType"] == "MIDPOINT"
+    assert _param(r, "localEntity1")["value"] == "pt"
+    assert _param(r, "localEntity2")["value"] == "diag"
+    assert [p["parameterId"] for p in r["parameters"]] == [
+        "localEntity1", "localEntity2",
+    ]
 
 
 def test_coincident_with_subpoint():
@@ -150,6 +162,24 @@ def test_angle_degrees_default():
     assert r["constraintType"] == "ANGLE"
     angle = _param(r, "angle")
     assert angle["expression"] == "90 deg"
+
+
+def test_angle_carries_orientation_booleans():
+    # Without clockwise/aligned/flipped Onshape regenerates the sketch with
+    # SKETCH_UNSOLVABLE_CONSTRAINT whatever the value.
+    r = serialize("ANGLE", entities=["l1", "l2"], value="30")
+    flags = {p["parameterId"]: p for p in r["parameters"]
+             if p["btType"] == "BTMParameterBoolean-144"}
+    assert {k: v["value"] for k, v in flags.items()} == {
+        "clockwise": False, "aligned": True, "flipped": False,
+    }
+
+
+def test_angle_orientation_overrides():
+    r = serialize("ANGLE", entities=["l1", "l2"], value="30",
+                  clockwise=True, aligned=False)
+    assert _param(r, "clockwise")["value"] is True
+    assert _param(r, "aligned")["value"] is False
 
 
 def test_angle_explicit_unit():

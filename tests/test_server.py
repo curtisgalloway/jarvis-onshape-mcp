@@ -1968,8 +1968,9 @@ class TestFeatureTools:
         assert parsed["feature_type"] == "chamfer"
 
     @pytest.mark.asyncio
+    @patch("onshape_mcp.server.ensure_axis_sketch", new_callable=AsyncMock, return_value="ax1")
     @patch("onshape_mcp.server.apply_feature_and_check")
-    async def test_create_revolve_success(self, mock_apply):
+    async def test_create_revolve_success(self, mock_apply, _mock_axis):
         mock_apply.return_value = _mock_apply_result(
             feature_id="rev123", feature_type="revolve"
         )
@@ -2008,8 +2009,9 @@ class TestFeatureTools:
         assert parsed["ok"] is True and parsed["feature_id"] == "lp123"
 
     @pytest.mark.asyncio
+    @patch("onshape_mcp.server.ensure_axis_sketch", new_callable=AsyncMock, return_value="ax1")
     @patch("onshape_mcp.server.apply_feature_and_check")
-    async def test_create_circular_pattern_success(self, mock_apply):
+    async def test_create_circular_pattern_success(self, mock_apply, _mock_axis):
         mock_apply.return_value = _mock_apply_result(
             feature_id="cp123", feature_type="circularPattern"
         )
@@ -2309,18 +2311,51 @@ class TestFeatureScriptTools:
     @pytest.mark.asyncio
     @patch("onshape_mcp.server.featurescript_manager")
     async def test_get_bounding_box_success(self, mock_fs):
-        """Test getting bounding box."""
+        """Bounding box comes back as compact millimeter corners and size."""
+        def _vec(*vals):
+            return {
+                "typeTag": "Vector",
+                "value": [{"value": v, "unitToPower": {"METER": 1}} for v in vals],
+            }
+
+        def _entry(key, vec):
+            return {"key": {"value": key}, "value": vec}
+
         mock_fs.get_bounding_box = AsyncMock(
-            return_value={"result": {"minCorner": [0, 0, 0], "maxCorner": [1, 1, 1]}}
+            return_value={
+                "result": {
+                    "typeTag": "Box3d",
+                    "value": [
+                        _entry("maxCorner", _vec(0.02, 0.01, 0.005)),
+                        _entry("minCorner", _vec(-0.02, 0.0, 0.0)),
+                    ],
+                }
+            }
         )
 
-        arguments = {
+        result = await call_tool("get_bounding_box", {
             "documentId": "d", "workspaceId": "w", "elementId": "e",
+        })
+
+        import json as _json
+        parsed = _json.loads(result[0].text)
+        assert parsed == {
+            "min_mm": [-20.0, 0.0, 0.0],
+            "max_mm": [20.0, 10.0, 5.0],
+            "size_mm": [40.0, 10.0, 5.0],
         }
 
-        result = await call_tool("get_bounding_box", arguments)
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.featurescript_manager")
+    async def test_get_bounding_box_empty_studio(self, mock_fs):
+        """An unparseable response says so instead of dumping raw JSON."""
+        mock_fs.get_bounding_box = AsyncMock(return_value={"result": {"value": []}})
 
-        assert "bounding box" in result[0].text.lower() or "Bounding" in result[0].text
+        result = await call_tool("get_bounding_box", {
+            "documentId": "d", "workspaceId": "w", "elementId": "e",
+        })
+
+        assert "unavailable" in result[0].text
 
     @pytest.mark.asyncio
     @patch("onshape_mcp.server.featurescript_manager")
