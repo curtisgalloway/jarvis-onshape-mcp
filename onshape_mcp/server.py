@@ -4,6 +4,7 @@ import os
 import sys
 import asyncio
 import base64
+import functools
 import json
 from typing import Any, Optional
 import httpx
@@ -41,6 +42,8 @@ from .api.describe import DescribeManager, _parse_bbox_response
 from .api.measurements import MeasurementManager
 from .api.custom_features import CustomFeatureManager, DEFAULT_FS_VERSION
 from .api.build_part import BuildPartManager, reply_json as _build_part_json
+from .api.urls import OnshapeUrlError, apply_url, looks_like_url, parse_onshape_url
+from .api.open_url import open_onshape_url
 from .api.drawing_ocr import callouts_to_dict, extract_callouts
 from .api.rendering import (
     ShadedViewManager,
@@ -186,9 +189,8 @@ custom_feature_manager = CustomFeatureManager(client)
 build_part_manager = BuildPartManager(client, custom_feature_manager, shaded_view_manager)
 
 
-@app.list_tools()
-async def list_tools() -> list[Tool]:
-    """List available MCP tools."""
+def _tool_definitions() -> list[Tool]:
+    """The tool list as written, before the generic `url` argument is added."""
     return [
         Tool(
             name="create_sketch_rectangle",
@@ -685,6 +687,19 @@ async def list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {"documentId": {"type": "string", "description": "Document ID"}},
                 "required": ["documentId"],
+            },
+        ),
+        Tool(
+            name="open_onshape_url",
+            description=(
+                "Resolve a pasted Onshape browser URL: document, workspace/version, "
+                "element name and type; for a Part Studio also parts with bounding boxes "
+                "(mm) and the feature list. Degrades to a note if Onshape rate-limits."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {"url": {"type": "string", "description": "Onshape tab URL"}},
+                "required": ["url"],
             },
         ),
         Tool(
@@ -2994,8 +3009,64 @@ async def _create_mate(
     )
 
 
+_URL_DESCRIPTION = "Onshape tab URL; fills documentId/workspaceId/elementId (explicit ids win)."
+_ID_ARGS = ("documentId", "workspaceId", "elementId")
+
+
+def _with_url_argument(tools: list[Tool]) -> list[Tool]:
+    """Add an optional `url` to every tool that takes document ids.
+
+    The ids a URL can supply stop being schema-required, so a call with only
+    `url` passes validation; `_required_ids` keeps the original requirement
+    and `call_tool` enforces it after the URL is applied.
+    """
+    out = []
+    for tool in tools:
+        schema = tool.inputSchema
+        props = schema.get("properties", {})
+        if tool.name == "open_onshape_url" or "documentId" not in props:
+            out.append(tool)
+            continue
+        schema = {
+            **schema,
+            "properties": {**props, "url": {"type": "string", "description": _URL_DESCRIPTION}},
+        }
+        if "required" in schema:
+            schema["required"] = [r for r in schema["required"] if r not in _ID_ARGS]
+        out.append(tool.model_copy(update={"inputSchema": schema}))
+    return out
+
+
+@functools.lru_cache(maxsize=1)
+def _required_ids() -> dict[str, frozenset[str]]:
+    """Per tool, which of documentId/workspaceId/elementId its schema requires."""
+    return {
+        t.name: frozenset(r for r in t.inputSchema.get("required", []) if r in _ID_ARGS)
+        for t in _tool_definitions()
+    }
+
+
+@app.list_tools()
+async def list_tools() -> list[Tool]:
+    """List available MCP tools."""
+    return _with_url_argument(_tool_definitions())
+
+
 @app.call_tool()
 async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageContent]:
+    """Apply a pasted Onshape URL to the arguments, then run the tool."""
+    if name != "open_onshape_url" and isinstance(arguments, dict):
+        if "url" in arguments or looks_like_url(arguments.get("documentId")):
+            try:
+                arguments = apply_url(
+                    name, arguments, _required_ids().get(name, frozenset(_ID_ARGS))
+                )
+            except OnshapeUrlError as e:
+                return [TextContent(type="text", text=f"Error: {e}")]
+    return await _dispatch_tool(name, arguments)
+
+
+async def _dispatch_tool(name: str, arguments: Any) -> list[TextContent | ImageContent]:
     """Handle tool calls."""
 
     if name == "create_sketch_rectangle":
@@ -3313,6 +3384,19 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                     text=f"Error setting variable: {str(e)}",
                 )
             ]
+
+    elif name == "open_onshape_url":
+        try:
+            parsed = parse_onshape_url(arguments.get("url", ""))
+            result = await open_onshape_url(client, parsed)
+            return [TextContent(type="text", text=json.dumps(result, indent=2, default=str))]
+        except OnshapeUrlError as e:
+            return [TextContent(type="text", text=f"Error: {e}")]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except Exception as e:
+            logger.exception("Unexpected error opening Onshape URL")
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
 
     elif name == "get_features":
         try:
