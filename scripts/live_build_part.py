@@ -1,5 +1,5 @@
 """Live regression harness for the build_part tool (docs/build_part.md,
-acceptance items 1, 2, 3, 5 and 6; item 4 is the enclosure follow-up).
+acceptance items 1 to 7, item 4 being the enclosure).
 
 Creates a few scratch documents named "zz-mcp-probe build_part ..." (the API
 key cannot delete documents, so the count is kept small) and checks measured
@@ -7,6 +7,7 @@ volume and bounding box against hand-computed values.
 
 Usage:
     op-go run --env-file .env -- uv run python scripts/live_build_part.py
+    op-go run --env-file .env -- uv run python scripts/live_build_part.py enclosure
 """
 
 from __future__ import annotations
@@ -35,8 +36,8 @@ async def call(name: str, args: dict) -> dict:
     return json.loads(out[0].text)
 
 
-async def new_doc(label: str) -> dict:
-    doc = await call("create_document", {"name": f"zz-mcp-probe build_part {label}"})
+async def new_doc(label: str, prefix: str = "zz-mcp-probe build_part") -> dict:
+    doc = await call("create_document", {"name": f"{prefix} {label}"})
     return {
         "documentId": doc["document_id"],
         "workspaceId": doc["workspace_id"],
@@ -163,6 +164,126 @@ async def item3(ps: dict) -> None:
     ring = part(r2, "ring")
     exp_ring = math.pi * 900 * 5 - 6 * math.pi * 4 * 5
     check("3 circular volume", close(ring["volume_mm3"], exp_ring, 0.001), f"{ring['volume_mm3']} vs {exp_ring:.2f}")
+
+
+def rrect(a: float, b: float, r: float) -> float:
+    """Area of an a x b rectangle with corner radius r."""
+    return a * b - (4 - math.pi) * r * r
+
+
+def enclosure_tree(cutout: bool, layout: str) -> dict:
+    enc = {
+        "inner": [50, 30, 20],
+        "wall": 2,
+        "floor": 2,
+        "r": 3,
+        "split": {"lid_h": 8, "lip_h": 2, "clearance": 0.2},
+        "layout": layout,
+        "standoffs": [
+            {"at": [-15, 0], "h": 5, "od": 6, "hole_d": 2.5},
+            {"at": [15, 0], "h": 5, "od": 6, "hole_d": 2.5},
+        ],
+    }
+    if cutout:
+        enc["cutouts"] = [
+            {"face": "+X", "shape": "rounded_rect", "size": [9, 3.5], "r": 1.2, "pos": 0, "z": 6}
+        ]
+    return {"case": {"enclosure": enc}}
+
+
+async def item4(ps: dict) -> None:
+    # Hand computation (mm; rrect(a, b, r) = a*b - (4 - pi) r^2):
+    #   outer 54 x 34 (inner 50 x 30 + 2 x wall 2), r 3; cavity r = 3 - 2 = 1.
+    #   height H = floor 2 + inner 20 + lid 2 (lid thickness = floor) = 24.
+    #   lid_h 8 => split plane z_s = 24 - 8 = 16; lip_h 2 => lip z 16..18.
+    #   lip thickness t = (wall - clearance)/2 = 0.9, so the lip ring is
+    #   rrect(51.8, 31.8, 1.9) - rrect(50, 30, 1) (outer radius 1 + 0.9).
+    #   Lid rebate (over the lip, 2 mm deep) is offset t + clearance = 1.1:
+    #   rrect(52.2, 32.2, 2.1).
+    #   Standoff: ring od 6, hole 2.5, 5 tall from the floor top; two of them.
+    #   base = rrect(54,34,3)*16 - rrect(50,30,1)*14 + lip ring*2 + 2 standoffs
+    #   lid  = rrect(54,34,3)*8 - rrect(52.2,32.2,2.1)*2 (z 16..18)
+    #          - rrect(50,30,1)*4 (cavity above the rebate, z 18..22)
+    #   cutout drop = rrect(9, 3.5, 1.2) * wall 2 (the USB-C slot on +X, z 6).
+    #   bboxes: base 54 x 34 x 18 (lip tops out at 18), lid 54 x 34 x 8.
+    #   print layout puts the lid 5 mm to the right of the base, upside down on
+    #   z 0..8: x from 59 - 27 = 32 to 86. Assembled: lid z 16..24.
+    outer = rrect(54, 34, 3)
+    cavity = rrect(50, 30, 1)
+    lip_ring = rrect(51.8, 31.8, 1.9) - cavity
+    standoff = math.pi * (3**2 - 1.25**2) * 5
+    base_v = outer * 16 - cavity * 14 + lip_ring * 2 + 2 * standoff
+    lid_v = outer * 8 - rrect(52.2, 32.2, 2.1) * 2 - cavity * 4
+    drop = rrect(9, 3.5, 1.2) * 2
+
+    plain = await build(ps, "case", enclosure_tree(False, "print"))
+    check("4 builds without cutout", plain.get("ok") is True, str(plain.get("error")))
+    names = sorted(p["name"] for p in plain["parts"])
+    check("4 two parts named case_base, case_lid", names == ["case_base", "case_lid"], str(names))
+    base0 = part(plain, "case_base")["volume_mm3"]
+    check("4 base volume (no cutout)", close(base0, base_v, 0.005), f"{base0} vs {base_v:.1f}")
+    check("4 lid volume", close(part(plain, "case_lid")["volume_mm3"], lid_v, 0.005), f"{part(plain, 'case_lid')['volume_mm3']} vs {lid_v:.1f}")
+
+    r = await build(ps, "case", enclosure_tree(True, "print"))
+    check("4 rebuilds with cutout", r.get("ok") is True, str(r.get("error")))
+    check("4 same feature id on rebuild", r.get("feature_id") == plain.get("feature_id"))
+    base, lid = part(r, "case_base"), part(r, "case_lid")
+    check("4 base volume", close(base["volume_mm3"], base_v - drop, 0.005), f"{base['volume_mm3']} vs {base_v - drop:.1f}")
+    check("4 lid volume (cutout leaves the lid alone)", close(lid["volume_mm3"], lid_v, 0.005), f"{lid['volume_mm3']} vs {lid_v:.1f}")
+    got_drop = base0 - base["volume_mm3"]
+    check("4 cutout goes through the wall", close(got_drop, drop, 0.03), f"volume drop {got_drop:.2f} vs {drop:.2f}")
+    check("4 base bbox 54x34x18", bbox_is(base, [54, 34, 18]), str(base["bbox_mm"]["size"]))
+    check("4 lid bbox 54x34x8", bbox_is(lid, [54, 34, 8]), str(lid["bbox_mm"]["size"]))
+    lmin, lmax = lid["bbox_mm"]["min"], lid["bbox_mm"]["max"]
+    check("4 print lid beside the base on z 0..8", abs(lmin[2]) < 0.01 and abs(lmin[0] - 32) < 0.01 and abs(lmax[0] - 86) < 0.01, f"{lmin} {lmax}")
+    studio = [p["name"] for p in await parts_in_studio(ps)]
+    check("4 exactly two solids in the studio", sorted(studio) == ["case_base", "case_lid"], str(studio))
+
+    a = await build(ps, "case", enclosure_tree(True, "assembled"))
+    check("4 assembled builds", a.get("ok") is True, str(a.get("error")))
+    ab, al = part(a, "case_base"), part(a, "case_lid")
+    check("4 assembled base z 0..18", abs(ab["bbox_mm"]["min"][2]) < 0.01 and abs(ab["bbox_mm"]["max"][2] - 18) < 0.01, str(ab["bbox_mm"]))
+    check("4 assembled lid z 16..24", abs(al["bbox_mm"]["min"][2] - 16) < 0.01 and abs(al["bbox_mm"]["max"][2] - 24) < 0.01, str(al["bbox_mm"]))
+    check("4 assembled lid x/y match the base", all(abs(x - y) < 0.01 for x, y in zip(al["bbox_mm"]["min"][:2] + al["bbox_mm"]["max"][:2], ab["bbox_mm"]["min"][:2] + ab["bbox_mm"]["max"][:2])))
+    check("4 assembled volumes unchanged", close(ab["volume_mm3"], base_v - drop, 0.005) and close(al["volume_mm3"], lid_v, 0.005))
+
+    # Every face: a 3 mm round hole through a 2 mm wall (or the 2 mm lid
+    # top / floor) removes pi * 1.5^2 * 2 from the part it lands in. Side
+    # cutouts at z 20 land in the lid, at z 6 in the base.
+    hole = math.pi * 2.25 * 2
+    faces = [
+        ("-X", {"z": 6, "pos": 5}, "case_base"),
+        ("+Y", {"z": 6, "pos": -5}, "case_base"),
+        ("-Y", {"z": 20, "pos": 5}, "case_lid"),
+        ("+Y", {"z": 20, "pos": 5}, "case_lid"),
+        ("top", {"pos": [5, 3]}, "case_lid"),
+        ("bottom", {"pos": [5, 3]}, "case_base"),
+    ]
+    for face, extra_fields, owner in faces:
+        t = enclosure_tree(False, "assembled")
+        t["case"]["enclosure"]["cutouts"] = [{"face": face, "shape": "circle", "d": 3, **extra_fields}]
+        rr = await build(ps, "case", t)
+        if rr.get("ok") is not True:
+            check(f"4 {face} cutout builds", False, str(rr.get("error")))
+            continue
+        want = {"case_base": base0, "case_lid": lid_v}
+        other = "case_lid" if owner == "case_base" else "case_base"
+        d_owner = want[owner] - part(rr, owner)["volume_mm3"]
+        d_other = want[other] - part(rr, other)["volume_mm3"]
+        check(
+            f"4 {face} z={extra_fields.get('z')} cutout cuts {owner} only",
+            close(d_owner, hole, 0.03) and abs(d_other) < 1,
+            f"drop {d_owner:.2f} vs {hole:.2f}; other {d_other:.2f}",
+        )
+
+    bad = enclosure_tree(True, "print")
+    bad["case"]["enclosure"]["cutouts"][0]["face"] = "left"
+    rej = await build(ps, "case", bad)
+    check(
+        "4 bad face rejected before the API with a node path",
+        rej.get("status") == "INVALID" and rej["error"]["node_path"] == "parts.case/enclosure/cutouts[0]",
+        str(rej.get("error")),
+    )
 
 
 async def count_features(ps: dict) -> int | None:
@@ -306,12 +427,17 @@ async def item7(ps: dict) -> None:
 
 
 async def main() -> int:
+    if "enclosure" in sys.argv[1:]:
+        await item4(await new_doc("", prefix="zz-mcp-probe enclosure"))
+        print(f"\n{len(FAILURES)} failure(s)")
+        return 1 if FAILURES else 0
     docs = {}
     for label in ("items 1-3", "item 5", "item 6", "item 7"):
         docs[label] = await new_doc(label)
     await item1(docs["items 1-3"])
     await item2(docs["items 1-3"])
     await item3(docs["items 1-3"])
+    await item4(await new_doc("", prefix="zz-mcp-probe enclosure"))
     await item5(docs["item 5"])
     await item6(docs["item 6"])
     await item7(docs["item 7"])

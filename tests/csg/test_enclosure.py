@@ -80,7 +80,10 @@ def test_cutout_in_lid_zone_cuts_lid():
     enc = broken(cutouts=[{"face": "+Y", "shape": "circle", "d": 4, "z": 20}])
     c = build(enc)
     assert sum(p == "parts.case/enclosure/cutouts[0]" for p in c.op_paths.values()) == 1
-    assert any(p.startswith("parts.case/enclosure/lid") or p == "parts.case/enclosure/layout" for p in c.op_paths.values())
+    assert any(
+        p.startswith("parts.case/enclosure/lid") or p == "parts.case/enclosure/layout"
+        for p in c.op_paths.values()
+    )
 
 
 def test_top_cutout_needs_split():
@@ -136,10 +139,17 @@ def test_validation_errors(enc, where):
 
 def test_part_name_collision():
     with pytest.raises(BuildError):
-        compile_parts("t", None, {"case": {"enclosure": CASE}, "case_lid": {"box": {"size": [1, 1, 1]}}}, "2931")
+        compile_parts(
+            "t",
+            None,
+            {"case": {"enclosure": CASE}, "case_lid": {"box": {"size": [1, 1, 1]}}},
+            "2931",
+        )
 
 
 def test_enclosure_only_at_top_level():
     with pytest.raises(BuildError) as exc:
-        compile_parts("t", None, {"p": {"union": [{"enclosure": CASE}, {"box": {"size": [1, 1, 1]}}]}}, "2931")
+        compile_parts(
+            "t", None, {"p": {"union": [{"enclosure": CASE}, {"box": {"size": [1, 1, 1]}}]}}, "2931"
+        )
     assert "top level" in exc.value.message

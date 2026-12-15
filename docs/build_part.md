@@ -215,6 +215,45 @@ Keep the generator pure (tree in, FS source and index map out) in
 - `difference` that removes nothing leaves the feature at INFO; the reply
   warns and lists the difference nodes.
 
+- **Enclosure (2026-12-15).** An `enclosure` is expanded in Python into two
+  plain CSG trees (`<key>_base`, `<key>_lid`) built by the ordinary nodes, so
+  each operation keeps its try/catch. Generated nodes carry a `_path`
+  override, so errors read `parts.case/enclosure/cutouts[0]`,
+  `.../standoffs[1]/hole`, `.../layout`, `.../extra.base[0]/...`. It is
+  rejected anywhere but the top level of `parts`. Choices the design left open:
+  - **Lip geometry (differs from the line "lip outer = cavity - 2x clearance").**
+    The lip is a ring on top of the base wall, flush with the cavity on its
+    inside, `(wall - clearance) / 2` thick. The lid has a rebate over its
+    bottom `lip_h` that leaves a gap of `clearance` all round and a rim of
+    `(wall - clearance) / 2`. This is why `clearance >= wall` is rejected.
+    `lip_h` must be less than the lid wall height (`lid_h - lid`).
+  - Height is `floor + inner z + lid`; the split plane is at `height - lid_h`.
+    `lid_h` must be less than the height and greater than the lid thickness.
+    Without `split` the result is one open base (`<key>_base`) and `lid`,
+    `layout` and `top` cutouts have no meaning (`top` is an error).
+  - `print` layout flips the lid about X and sets it 5 mm to the +X side of the
+    base on Z=0. `assembled` leaves both in place (the lip overlaps the lid's
+    rebate in Z, so the base bbox reaches `split + lip_h`).
+  - Cutouts are applied to each part they touch (side cutouts by Z range;
+    `top` to the lid, `bottom` to the base). The tool starts 0.5 mm inside
+    the cavity and runs 1 mm past the outside. A cutout whose edge is exactly
+    tangent to a step in the lid (the rebate top, the cavity roof) makes
+    Onshape report `BOOLEAN_NON_MANIFOLD_RESULT`; nudge it by a fraction of
+    a millimeter. For `top` and `bottom`, `pos` is `[x, y]` and `z` is not
+    allowed. Side cutouts must lie within `0..height` and the cavity span.
+  - `extra` keys are `base`, `lid` (unioned) and `base_subtract`,
+    `lid_subtract` (subtracted), all in the assembled frame, before `layout`.
+  - Standoffs run from 1 mm inside the floor to `floor + h`; the hole is
+    `h` deep. A standoff must fit the cavity rectangle and be at most the
+    cavity height. Part names that collide with another `parts` key are
+    rejected.
+  - Live (acceptance 4): the measured volumes and bboxes match hand
+    computation within 0.01 %; the +X cutout volume drop equals
+    `rounded-rect area x wall`; each face (-X, +Y, -Y, top, bottom) removes
+    the volume of its hole from the expected part only. Not verified live: the
+    sign of `pos` on a face (only volumes were checked, and the harness
+    cutouts at `pos` != 0 would give the same volume mirrored).
+
 ## Out of scope for v1
 
 Hull and Minkowski, text, imported meshes, loops and modules, Variable
